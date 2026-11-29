@@ -664,6 +664,15 @@ TEST_MODULE_MATRIX: Final[dict[str, TestModuleClassification]] = dict(
             "FC27 controlled operations alert canary contract, narrow open/resolve API, evaluator isolation, and grants.",
         ),
         _entry(
+            "tests/test_fc27_alert_policy_and_shadow.py",
+            "POSTGRES_PARALLEL_SAFE",
+            ("postgres", "domain", "security", "offline", "network_forbidden"),
+            "postgres_parallel_safe",
+            "full-postgres",
+            ("postgres-focused",),
+            "FC27 production alert policy-as-code, read-only shadow evaluation, hysteresis, and historical replay tests.",
+        ),
+        _entry(
             "tests/test_fc27_search_scout_graph.py",
             "POSTGRES_PARALLEL_SAFE",
             ("postgres", "domain", "offline", "network_forbidden"),
