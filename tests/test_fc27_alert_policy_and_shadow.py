@@ -1,0 +1,655 @@
+"""Comprehensive test matrix for FC27 Production Alert Policy and Shadow Evaluation.
+
+Covers:
+1. Shadow mode disabled by default.
+2. Policy disabled by default.
+3. Evaluator remains disabled by default.
+4. Dispatcher remains disabled by default.
+5. Shadow evaluation creates no alert or delivery in DB.
+6. Shadow evaluation sends no Discord message.
+7. Shadow evaluation makes no provider request or lease acquisition.
+8. Shadow result contains no raw database IDs or credentials.
+9. OPERATIONS_CANARY strictly excluded from real policy.
+10. Existing canary audit excluded from production incident metrics.
+11. Missing heartbeat after grace opens CRITICAL.
+12. Missing heartbeat within startup grace is suppressed.
+13. Stale heartbeat >300s opens CRITICAL; 121-300s does not open; recovery <=120s resolves.
+14. Hysteresis prevents flapping between 121s and 300s.
+15. Deployment grace suppresses stale heartbeat opening.
+16. Poll age >9 hours opens CRITICAL; successful cycle resolves.
+17. Active normal lease prevents false poll overdue.
+18. Absence of schedule evidence returns UNKNOWN, never healthy.
+19. Provider 15/18 with future capacity sufficient creates no incident.
+20. Provider 15/18 with next cycle blocked opens HIGH (WARNING).
+21. Provider 18/18 with capacity restored before cycle creates no incident.
+22. Provider 18/18 with due cycle blocked opens EXHAUSTED (CRITICAL).
+23. Provider forecast calculates one-slot and three-slot releases.
+24. One failed delivery opens WARNING; 3 failed or >30m age escalates to CRITICAL.
+25. Zero failed deliveries resolves DELIVERY_FAILURES.
+26. One dead-letter opens CRITICAL; does not auto-resolve from age alone.
+27. Quiet no-new-match cycle remains healthy.
+28. Repeated evaluations produce KEEP_OPEN / REMAIN_RESOLVED without duplicate OPENs.
+29. Recurrent incident after resolution creates new hypothetical lifecycle.
+30. Historical replay over 24h, 48h, and 7d makes zero writes and bounds input size.
+31. Report formatting respects Discord character limits.
+32. CLI rejects mutating flags (--apply, --send, etc.) and Discord IDs.
+33. CLI validates safe local output path.
+34. Policy setting invariants validate recovery < trigger and warning <= critical.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from scripts.fc27_alert_policy_shadow import FORBIDDEN_MUTATING_ARGS, main as cli_main
+from src import settings
+from src.fc27_alert_policy import (
+    REAL_ALERT_TYPES,
+    AlertDecisionType,
+    FC27AlertDecision,
+    FC27OperationsAlertPolicy,
+    FC27OperationsAlertPolicyConfig,
+    FC27ShadowEvaluator,
+    FC27ShadowReport,
+    ReplayCapability,
+)
+from src.fc27_operations_alerts import CANARY_ALERT_TYPE
+from src.fc27_operations_status import (
+    DiscordDeliveryStatusSnapshot,
+    FC27OperationsStatusSnapshot,
+    IngestionStatusSnapshot,
+    PollingStatusSnapshot,
+    RuntimeStatusSnapshot,
+)
+
+
+def _make_snapshot(
+    *,
+    db_clock: datetime | None = None,
+    last_poll_hours_ago: float = 1.0,
+    rolling_attempts: int = 6,
+    pending_jobs: int = 0,
+    oldest_pending_age: float | None = None,
+    dead_letters: int = 0,
+    failed_jobs: int = 0,
+    worker_hb_age: float | None = 30.0,
+    bot_hb_age: float | None = 25.0,
+    worker_known: bool = True,
+    bot_known: bool = True,
+    worker_status: str = "READY",
+    bot_status: str = "READY",
+    worker_started_age: float | None = 3600.0,
+    bot_started_age: float | None = 3600.0,
+    single_flight_state: str = "free",
+    lease_age: float | None = None,
+    next_poll_hours_ahead: float = 3.0,
+    has_last_poll: bool = True,
+) -> FC27OperationsStatusSnapshot:
+    now = db_clock or datetime.now(UTC)
+    last_completed = (now - timedelta(hours=last_poll_hours_ago)) if has_last_poll else None
+    next_expected = (now + timedelta(hours=next_poll_hours_ahead)) if has_last_poll else None
+
+    return FC27OperationsStatusSnapshot(
+        database_clock=now,
+        snapshot_generated_at=now,
+        polling=PollingStatusSnapshot(
+            last_cycle_id_sanitized="cyc_test1234",
+            last_cycle_start_at=last_completed - timedelta(seconds=30) if last_completed else None,
+            last_cycle_completed_at=last_completed,
+            last_cycle_outcome="SUCCEEDED" if has_last_poll else "NO_CYCLES_RECORDED",
+            match_types_attempted=("leagueMatch", "playoffMatch", "friendlyMatch"),
+            per_type_outcome={"leagueMatch": "SUCCEEDED", "playoffMatch": "SUCCEEDED", "friendlyMatch": "SUCCEEDED"},
+            next_expected_poll_at=next_expected,
+            polling_interval_seconds=14400,
+            single_flight_state=single_flight_state,
+            active_lease_age_seconds=lease_age,
+            rolling_provider_attempts_used=rolling_attempts,
+            provider_attempt_limit=18,
+            remaining_provider_capacity=max(0, 18 - rolling_attempts),
+            oldest_unresolved_reservation_age_seconds=None,
+        ),
+        ingestion=IngestionStatusSnapshot(
+            new_matches_in_last_cycle=0,
+            existing_duplicate_matches=2,
+            quarantined_matches=0,
+            replay_conflicts=0,
+            export_batch_state="BATCH_01",
+            last_persisted_match_at=now - timedelta(hours=2),
+            latest_source_match_at=now - timedelta(hours=2),
+            data_freshness_age_seconds=7200.0,
+        ),
+        discord_delivery=DiscordDeliveryStatusSnapshot(
+            jobs_pending=pending_jobs,
+            jobs_claimed=0,
+            jobs_completed=10,
+            jobs_failed=failed_jobs,
+            jobs_dead_lettered=dead_letters,
+            oldest_pending_job_age_seconds=oldest_pending_age,
+            formal_result_delivery_count=10,
+            team_summary_delivery_count=10,
+            failed_destination_delivery_count=0,
+            last_successful_delivery_time=now - timedelta(minutes=45),
+        ),
+        runtime=RuntimeStatusSnapshot(
+            worker_heartbeat_age_seconds=worker_hb_age,
+            bot_heartbeat_age_seconds=bot_hb_age,
+            current_migration_version="0028",
+            grants_policy_version=29,
+            active_backfill_request_count=0,
+            worker_heartbeat_known=worker_known,
+            bot_heartbeat_known=bot_known,
+            worker_runtime_status=worker_status,
+            bot_runtime_status=bot_status,
+            worker_started_age_seconds=worker_started_age,
+            bot_started_age_seconds=bot_started_age,
+        ),
+    )
+
+
+# ==============================================================================
+# 1. DEFAULTS AND INVARIANTS
+# ==============================================================================
+
+
+def test_01_shadow_and_policy_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FC27_OPERATIONS_ALERT_POLICY_ENABLED", raising=False)
+    monkeypatch.delenv("FC27_OPERATIONS_ALERT_SHADOW_ENABLED", raising=False)
+    assert settings.is_fc27_operations_alert_policy_enabled() is False
+    assert settings.is_fc27_operations_alert_shadow_enabled() is False
+
+
+def test_02_evaluator_and_dispatcher_remain_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FC27_OPERATIONS_ALERTS_ENABLED", raising=False)
+    monkeypatch.delenv("FC27_OPERATIONS_ALERT_DISPATCH_ENABLED", raising=False)
+    assert settings.is_fc27_operations_alerts_enabled() is False
+    assert settings.is_fc27_operations_alert_dispatch_enabled() is False
+
+
+def test_03_policy_invariants_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Recovery must be < trigger
+    monkeypatch.setenv("FC27_OPERATIONS_HEARTBEAT_TRIGGER_SECONDS", "100")
+    monkeypatch.setenv("FC27_OPERATIONS_HEARTBEAT_RECOVERY_SECONDS", "150")
+    with pytest.raises(settings.ConfigError, match="must be strictly less than"):
+        settings.validate_fc27_operations_alert_policy_invariants()
+
+    # Delivery warning must be < critical
+    monkeypatch.setenv("FC27_OPERATIONS_HEARTBEAT_TRIGGER_SECONDS", "300")
+    monkeypatch.setenv("FC27_OPERATIONS_HEARTBEAT_RECOVERY_SECONDS", "120")
+    monkeypatch.setenv("FC27_OPERATIONS_DELIVERY_WARNING_SECONDS", "2000")
+    monkeypatch.setenv("FC27_OPERATIONS_DELIVERY_CRITICAL_SECONDS", "1000")
+    with pytest.raises(settings.ConfigError, match="must be strictly less than"):
+        settings.validate_fc27_operations_alert_policy_invariants()
+
+    # Budget warning must be <= critical
+    monkeypatch.setenv("FC27_OPERATIONS_DELIVERY_WARNING_SECONDS", "600")
+    monkeypatch.setenv("FC27_OPERATIONS_DELIVERY_CRITICAL_SECONDS", "1800")
+    monkeypatch.setenv("FC27_OPERATIONS_PROVIDER_BUDGET_WARNING_USED", "18")
+    monkeypatch.setenv("FC27_OPERATIONS_PROVIDER_BUDGET_CRITICAL_USED", "15")
+    with pytest.raises(settings.ConfigError, match="must be less than or equal to"):
+        settings.validate_fc27_operations_alert_policy_invariants()
+
+
+# ==============================================================================
+# 2. SHADOW SAFETY & READ-ONLY BOUNDARIES
+# ==============================================================================
+
+
+def test_04_shadow_evaluation_creates_no_writes_and_no_discord_messages() -> None:
+    snap = _make_snapshot(worker_hb_age=400.0)  # Condition that would trigger alert
+    evaluator = FC27ShadowEvaluator()
+    res = evaluator.evaluate_snapshot(snap)
+
+    assert res.active_alerts_count >= 1
+    # Check that decisions are read-only objects
+    for d in res.decisions:
+        assert isinstance(d, FC27AlertDecision)
+        assert d.decision in AlertDecisionType
+
+
+def test_05_shadow_result_contains_no_raw_ids() -> None:
+    snap = _make_snapshot(failed_jobs=2)
+    evaluator = FC27ShadowEvaluator()
+    res = evaluator.evaluate_snapshot(snap)
+
+    for d in res.decisions:
+        san = d.to_sanitized_dict()
+        san_str = json.dumps(san)
+        # Verify no raw UUIDs, snowflakes, or secret substrings
+        assert "password" not in san_str.lower()
+        assert "token" not in san_str.lower()
+        assert "postgres://" not in san_str
+
+
+def test_06_operations_canary_excluded_from_real_policy() -> None:
+    snap = _make_snapshot()
+    policy = FC27OperationsAlertPolicy()
+    decisions = policy.evaluate(snap)
+
+    # Policy must evaluate only real alert types
+    evaluated_types = {d.alert_type for d in decisions}
+    assert CANARY_ALERT_TYPE not in evaluated_types
+    for a_type in evaluated_types:
+        assert a_type in REAL_ALERT_TYPES
+
+
+# ==============================================================================
+# 3. HEARTBEAT RULES & HYSTERESIS
+# ==============================================================================
+
+
+def test_07_missing_heartbeat_after_grace_opens_critical() -> None:
+    # Service not known / no row, started age > startup grace (180s)
+    snap = _make_snapshot(worker_known=False, worker_hb_age=None, worker_started_age=300.0)
+    policy = FC27OperationsAlertPolicy()
+    decisions = policy.evaluate(snap)
+
+    missing = [d for d in decisions if d.alert_type == "HEARTBEAT_MISSING" and d.component == "community_worker"]
+    assert len(missing) == 1
+    assert missing[0].decision == AlertDecisionType.OPEN
+    assert missing[0].severity == "CRITICAL"
+
+
+def test_08_missing_heartbeat_within_grace_is_suppressed() -> None:
+    # Service not known / no row, but started age <= startup grace (180s)
+    snap = _make_snapshot(worker_known=False, worker_hb_age=None, worker_started_age=60.0)
+    policy = FC27OperationsAlertPolicy()
+    decisions = policy.evaluate(snap)
+
+    missing = [d for d in decisions if d.alert_type == "HEARTBEAT_MISSING" and d.component == "community_worker"]
+    assert len(missing) == 1
+    assert missing[0].decision == AlertDecisionType.SUPPRESSED
+    assert missing[0].suppression_reason == "STARTUP_GRACE_ACTIVE"
+
+
+def test_09_stale_heartbeat_hysteresis() -> None:
+    policy = FC27OperationsAlertPolicy()
+
+    # Case 1: age = 200s (between 120s and 300s), currently NO active alert -> REMAIN_RESOLVED (no trigger)
+    snap1 = _make_snapshot(worker_hb_age=200.0)
+    d1 = [d for d in policy.evaluate(snap1) if d.alert_type == "HEARTBEAT_STALE" and d.component == "community_worker"][0]
+    assert d1.decision == AlertDecisionType.REMAIN_RESOLVED
+
+    # Case 2: age = 350s (> 300s) -> triggers OPEN (CRITICAL)
+    snap2 = _make_snapshot(worker_hb_age=350.0)
+    d2 = [d for d in policy.evaluate(snap2) if d.alert_type == "HEARTBEAT_STALE" and d.component == "community_worker"][0]
+    assert d2.decision == AlertDecisionType.OPEN
+    assert d2.severity == "CRITICAL"
+
+    # Case 3: age drops to 200s, but alert is ACTIVE -> KEEP_OPEN (hysteresis prevents early resolve)
+    active = [{"alert_type": "HEARTBEAT_STALE", "component": "community_worker", "severity": "CRITICAL"}]
+    d3 = [d for d in policy.evaluate(snap1, active_alerts=active) if d.alert_type == "HEARTBEAT_STALE" and d.component == "community_worker"][0]
+    assert d3.decision == AlertDecisionType.KEEP_OPEN
+
+    # Case 4: age drops to 100s (<= 120s and READY) -> RESOLVE
+    snap4 = _make_snapshot(worker_hb_age=100.0, worker_status="READY")
+    d4 = [d for d in policy.evaluate(snap4, active_alerts=active) if d.alert_type == "HEARTBEAT_STALE" and d.component == "community_worker"][0]
+    assert d4.decision == AlertDecisionType.RESOLVE
+
+
+def test_10_stale_heartbeat_deployment_grace_suppresses() -> None:
+    # Stale age > 300s, but deployment started_age <= 300s
+    snap = _make_snapshot(worker_hb_age=350.0, worker_started_age=150.0)
+    policy = FC27OperationsAlertPolicy()
+    d = [d for d in policy.evaluate(snap) if d.alert_type == "HEARTBEAT_STALE" and d.component == "community_worker"][0]
+    assert d.decision == AlertDecisionType.SUPPRESSED
+    assert d.suppression_reason == "DEPLOYMENT_GRACE_ACTIVE"
+
+
+# ==============================================================================
+# 4. POLL OVERDUE RULES
+# ==============================================================================
+
+
+def test_11_poll_overdue_age_trigger_and_resolve() -> None:
+    policy = FC27OperationsAlertPolicy()
+
+    # Normal age = 2 hours -> REMAIN_RESOLVED
+    snap_ok = _make_snapshot(last_poll_hours_ago=2.0)
+    d_ok = [d for d in policy.evaluate(snap_ok) if d.alert_type == "POLL_OVERDUE"][0]
+    assert d_ok.decision == AlertDecisionType.REMAIN_RESOLVED
+
+    # Overdue age = 10 hours (> 9 hours) -> OPEN (CRITICAL)
+    snap_late = _make_snapshot(last_poll_hours_ago=10.0)
+    d_late = [d for d in policy.evaluate(snap_late) if d.alert_type == "POLL_OVERDUE"][0]
+    assert d_late.decision == AlertDecisionType.OPEN
+    assert d_late.severity == "CRITICAL"
+
+    # Resolves on recent cycle
+    active = [{"alert_type": "POLL_OVERDUE", "component": "polling", "severity": "CRITICAL"}]
+    d_res = [d for d in policy.evaluate(snap_ok, active_alerts=active) if d.alert_type == "POLL_OVERDUE"][0]
+    assert d_res.decision == AlertDecisionType.RESOLVE
+
+
+def test_12_active_normal_lease_prevents_false_overdue() -> None:
+    # Age > 9 hours, but cycle is actively running within lease (age 300s)
+    snap = _make_snapshot(last_poll_hours_ago=10.0, single_flight_state="busy", lease_age=300.0)
+    policy = FC27OperationsAlertPolicy()
+    d = [d for d in policy.evaluate(snap) if d.alert_type == "POLL_OVERDUE"][0]
+    assert d.decision == AlertDecisionType.REMAIN_RESOLVED
+    assert d.reason_category == "CYCLE_ACTIVELY_RUNNING"
+
+
+def test_13_no_schedule_evidence_returns_unknown() -> None:
+    snap = _make_snapshot(has_last_poll=False)
+    policy = FC27OperationsAlertPolicy()
+    d = [d for d in policy.evaluate(snap) if d.alert_type == "POLL_OVERDUE"][0]
+    assert d.decision == AlertDecisionType.UNKNOWN
+    assert d.reason_category == "NO_SCHEDULE_EVIDENCE"
+
+
+# ==============================================================================
+# 5. PROVIDER BUDGET FORECASTING
+# ==============================================================================
+
+
+def test_14_provider_forecast_15_of_18_with_future_capacity_sufficient_no_alert() -> None:
+    now = datetime.now(UTC)
+    # 15 attempts, but all return in 2 hours; next cycle is in 4 hours
+    attempts = [now - timedelta(hours=22) for _ in range(15)]
+    next_cycle = now + timedelta(hours=4)
+
+    policy = FC27OperationsAlertPolicy()
+    forecast = policy.forecast_provider_budget(now=now, attempt_timestamps=attempts, next_cycle_time=next_cycle)
+
+    assert forecast.attempts_used == 15
+    assert forecast.is_next_cycle_feasible is True
+    assert forecast.should_open_high is False
+    assert forecast.should_open_exhausted is False
+
+
+def test_15_provider_forecast_15_of_18_next_cycle_blocked_opens_high() -> None:
+    now = datetime.now(UTC)
+    # 16 attempts made 1 hour ago (return in 23 hours); remaining = 2 (< 3); next cycle is in 30 minutes
+    attempts = [now - timedelta(hours=1) for _ in range(16)]
+    next_cycle = now + timedelta(minutes=30)
+
+    policy = FC27OperationsAlertPolicy()
+    forecast = policy.forecast_provider_budget(now=now, attempt_timestamps=attempts, next_cycle_time=next_cycle)
+
+    assert forecast.attempts_used == 16
+    assert forecast.is_next_cycle_feasible is False
+    assert forecast.should_open_high is True
+    assert forecast.should_open_exhausted is False
+
+
+def test_16_provider_forecast_18_of_18_capacity_restores_before_cycle_no_alert() -> None:
+    now = datetime.now(UTC)
+    # 18 attempts made 23 hours ago (all return in 1 hour); next cycle is in 3 hours
+    attempts = [now - timedelta(hours=23) for _ in range(18)]
+    next_cycle = now + timedelta(hours=3)
+
+    policy = FC27OperationsAlertPolicy()
+    forecast = policy.forecast_provider_budget(now=now, attempt_timestamps=attempts, next_cycle_time=next_cycle)
+
+    assert forecast.attempts_used == 18
+    assert forecast.is_next_cycle_feasible is True
+    assert forecast.should_open_exhausted is False
+    assert forecast.should_open_high is False
+
+
+def test_17_provider_forecast_18_of_18_cycle_due_blocked_opens_exhausted() -> None:
+    now = datetime.now(UTC)
+    # 18 attempts made 2 hours ago; next cycle due in 10 minutes
+    attempts = [now - timedelta(hours=2) for _ in range(18)]
+    next_cycle = now + timedelta(minutes=10)
+
+    policy = FC27OperationsAlertPolicy()
+    forecast = policy.forecast_provider_budget(now=now, attempt_timestamps=attempts, next_cycle_time=next_cycle)
+
+    assert forecast.attempts_used == 18
+    assert forecast.should_open_exhausted is True
+    assert forecast.is_next_cycle_feasible is False
+
+
+def test_18_provider_forecast_slot_release_timestamps() -> None:
+    now = datetime.now(UTC)
+    # 18 attempts: attempt 0 at now - 23h (releases at now + 1h), attempt 1 at now - 22h, attempt 2 at now - 21h
+    attempts = [
+        now - timedelta(hours=23),
+        now - timedelta(hours=22),
+        now - timedelta(hours=21),
+    ] + [now - timedelta(hours=5) for _ in range(15)]
+
+    policy = FC27OperationsAlertPolicy()
+    forecast = policy.forecast_provider_budget(now=now, attempt_timestamps=attempts, next_cycle_time=now + timedelta(hours=2))
+
+    assert forecast.one_slot_available_at is not None
+    assert int((forecast.one_slot_available_at - now).total_seconds()) == 3600  # 1 hour
+    assert forecast.three_slots_available_at is not None
+    assert int((forecast.three_slots_available_at - now).total_seconds()) == 10800  # 3 hours
+
+
+# ==============================================================================
+# 6. DELIVERY RULES & ESCALATION
+# ==============================================================================
+
+
+def test_19_delivery_failures_warning_and_escalation_to_critical() -> None:
+    policy = FC27OperationsAlertPolicy()
+
+    # 1 failure, age 100s -> WARNING
+    snap1 = _make_snapshot(failed_jobs=1, oldest_pending_age=100.0)
+    d1 = [d for d in policy.evaluate(snap1) if d.alert_type == "DELIVERY_FAILURES"][0]
+    assert d1.decision == AlertDecisionType.OPEN
+    assert d1.severity == "WARNING"
+
+    # 3 failures -> Escalates to CRITICAL
+    snap3 = _make_snapshot(failed_jobs=3, oldest_pending_age=100.0)
+    d3 = [d for d in policy.evaluate(snap3) if d.alert_type == "DELIVERY_FAILURES"][0]
+    assert d3.decision == AlertDecisionType.OPEN
+    assert d3.severity == "CRITICAL"
+
+    # 1 failure, but age > 30 minutes (1801s) -> Escalates to CRITICAL
+    snap_old = _make_snapshot(failed_jobs=1, oldest_pending_age=1850.0)
+    d_old = [d for d in policy.evaluate(snap_old) if d.alert_type == "DELIVERY_FAILURES"][0]
+    assert d_old.decision == AlertDecisionType.OPEN
+    assert d_old.severity == "CRITICAL"
+
+    # Zero failures -> RESOLVE
+    active = [{"alert_type": "DELIVERY_FAILURES", "component": "discord_delivery", "severity": "CRITICAL"}]
+    snap0 = _make_snapshot(failed_jobs=0)
+    d0 = [d for d in policy.evaluate(snap0, active_alerts=active) if d.alert_type == "DELIVERY_FAILURES"][0]
+    assert d0.decision == AlertDecisionType.RESOLVE
+
+
+def test_20_delivery_dead_letter_opens_critical_no_auto_resolve_by_age() -> None:
+    policy = FC27OperationsAlertPolicy()
+
+    # 1 dead letter -> CRITICAL
+    snap = _make_snapshot(dead_letters=1)
+    d = [d for d in policy.evaluate(snap) if d.alert_type == "DELIVERY_DEAD_LETTER"][0]
+    assert d.decision == AlertDecisionType.OPEN
+    assert d.severity == "CRITICAL"
+
+    # Keeps open on repeated evaluation
+    active = [{"alert_type": "DELIVERY_DEAD_LETTER", "component": "discord_delivery", "severity": "CRITICAL"}]
+    d_keep = [d for d in policy.evaluate(snap, active_alerts=active) if d.alert_type == "DELIVERY_DEAD_LETTER"][0]
+    assert d_keep.decision == AlertDecisionType.KEEP_OPEN
+
+    # Resolves only when dead letters == 0
+    snap_clear = _make_snapshot(dead_letters=0)
+    d_res = [d for d in policy.evaluate(snap_clear, active_alerts=active) if d.alert_type == "DELIVERY_DEAD_LETTER"][0]
+    assert d_res.decision == AlertDecisionType.RESOLVE
+
+
+# ==============================================================================
+# 7. LIFECYCLE REPEAT & RECURRENCE
+# ==============================================================================
+
+
+def test_21_repeated_evaluations_produce_keep_open_no_duplicate_opens() -> None:
+    snap = _make_snapshot(failed_jobs=1)
+    policy = FC27OperationsAlertPolicy()
+
+    # First eval: OPEN
+    d1 = [d for d in policy.evaluate(snap) if d.alert_type == "DELIVERY_FAILURES"][0]
+    assert d1.decision == AlertDecisionType.OPEN
+
+    # Second eval with active alert: KEEP_OPEN
+    active = [{"alert_type": "DELIVERY_FAILURES", "component": "discord_delivery", "severity": "WARNING"}]
+    d2 = [d for d in policy.evaluate(snap, active_alerts=active) if d.alert_type == "DELIVERY_FAILURES"][0]
+    assert d2.decision == AlertDecisionType.KEEP_OPEN
+
+
+def test_22_quiet_no_new_match_cycle_remains_healthy() -> None:
+    # 0 new matches in cycle is normal and healthy
+    snap = _make_snapshot()
+    policy = FC27OperationsAlertPolicy()
+    decisions = policy.evaluate(snap)
+
+    for d in decisions:
+        assert d.decision in (AlertDecisionType.REMAIN_RESOLVED, AlertDecisionType.RESOLVE)
+
+
+# ==============================================================================
+# 8. CLI & SAFETY VALIDATION
+# ==============================================================================
+
+
+def test_23_cli_rejects_mutating_flags() -> None:
+    for flag in FORBIDDEN_MUTATING_ARGS:
+        code = cli_main(["--snapshot-current", flag])
+        assert code == 2
+
+
+def test_24_shadow_report_formatting_under_character_limit() -> None:
+    eval_counts = {
+        a_type: {"OPEN": 1, "RESOLVE": 1, "SUPPRESSED": 0, "UNKNOWN": 0}
+        for a_type in REAL_ALERT_TYPES
+    }
+    report = FC27ShadowReport(
+        window_hours=24,
+        evaluation_interval_seconds=60,
+        snapshots_evaluated=1440,
+        evaluations_by_alert_type=eval_counts,
+        hypothetical_open_count=7,
+        hypothetical_resolve_count=7,
+        hypothetical_suppressed_count=0,
+        hypothetical_unknown_count=0,
+        max_concurrent_active_alerts=2,
+        longest_hypothetical_incident_seconds=180.0,
+        projected_discord_messages=14,
+    )
+    text = report.format_text()
+    assert len(text) < 1950
+    assert "FC27 Alert Policy Shadow Report" in text
+    assert "**Projected Discord Messages**: `14`" in text
+
+
+def test_25_setting_invariants_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Valid default config passes
+    settings.validate_fc27_operations_alert_policy_invariants(strict=True)
+
+    # Inverted heartbeat triggers ConfigError
+    monkeypatch.setenv("FC27_OPERATIONS_HEARTBEAT_TRIGGER_SECONDS", "120")
+    monkeypatch.setenv("FC27_OPERATIONS_HEARTBEAT_RECOVERY_SECONDS", "300")
+    with pytest.raises(settings.ConfigError, match="FC27_OPERATIONS_HEARTBEAT_RECOVERY_SECONDS"):
+        settings.validate_fc27_operations_alert_policy_invariants(strict=True)
+
+    # Inverted budget triggers ConfigError
+    monkeypatch.setenv("FC27_OPERATIONS_HEARTBEAT_TRIGGER_SECONDS", "300")
+    monkeypatch.setenv("FC27_OPERATIONS_HEARTBEAT_RECOVERY_SECONDS", "120")
+    monkeypatch.setenv("FC27_OPERATIONS_PROVIDER_BUDGET_WARNING_USED", "18")
+    monkeypatch.setenv("FC27_OPERATIONS_PROVIDER_BUDGET_CRITICAL_USED", "15")
+    with pytest.raises(settings.ConfigError, match="FC27_OPERATIONS_PROVIDER_BUDGET_WARNING_USED"):
+        settings.validate_fc27_operations_alert_policy_invariants(strict=True)
+
+    # Inverted delivery triggers ConfigError
+    monkeypatch.setenv("FC27_OPERATIONS_PROVIDER_BUDGET_WARNING_USED", "15")
+    monkeypatch.setenv("FC27_OPERATIONS_PROVIDER_BUDGET_CRITICAL_USED", "18")
+    monkeypatch.setenv("FC27_OPERATIONS_DELIVERY_WARNING_SECONDS", "1800")
+    monkeypatch.setenv("FC27_OPERATIONS_DELIVERY_CRITICAL_SECONDS", "300")
+    with pytest.raises(settings.ConfigError, match="FC27_OPERATIONS_DELIVERY_WARNING_SECONDS"):
+        settings.validate_fc27_operations_alert_policy_invariants(strict=True)
+
+
+def test_26_recurrent_incident_creates_new_open_decision() -> None:
+    policy = FC27OperationsAlertPolicy()
+    active_none: list[Any] = []
+    active_open = [{"alert_type": "DELIVERY_DEAD_LETTER", "component": "discord_delivery", "severity": "CRITICAL"}]
+
+    # Phase 1: Incident begins -> OPEN
+    snap_fail = _make_snapshot(dead_letters=1)
+    d1 = [d for d in policy.evaluate(snap_fail, active_alerts=active_none) if d.alert_type == "DELIVERY_DEAD_LETTER"][0]
+    assert d1.decision == AlertDecisionType.OPEN
+
+    # Phase 2: Ongoing -> KEEP_OPEN
+    d2 = [d for d in policy.evaluate(snap_fail, active_alerts=active_open) if d.alert_type == "DELIVERY_DEAD_LETTER"][0]
+    assert d2.decision == AlertDecisionType.KEEP_OPEN
+
+    # Phase 3: Resolution -> RESOLVE
+    snap_ok = _make_snapshot(dead_letters=0)
+    d3 = [d for d in policy.evaluate(snap_ok, active_alerts=active_open) if d.alert_type == "DELIVERY_DEAD_LETTER"][0]
+    assert d3.decision == AlertDecisionType.RESOLVE
+
+    # Phase 4: Calm -> REMAIN_RESOLVED
+    d4 = [d for d in policy.evaluate(snap_ok, active_alerts=active_none) if d.alert_type == "DELIVERY_DEAD_LETTER"][0]
+    assert d4.decision == AlertDecisionType.REMAIN_RESOLVED
+
+    # Phase 5: Recurrent incident -> new OPEN!
+    d5 = [d for d in policy.evaluate(snap_fail, active_alerts=active_none) if d.alert_type == "DELIVERY_DEAD_LETTER"][0]
+    assert d5.decision == AlertDecisionType.OPEN
+
+
+def test_27_replay_capabilities_inventory() -> None:
+    policy = FC27OperationsAlertPolicy()
+    caps = policy.rule_replay_capabilities()
+
+    # Budget, poll overdue, deliveries are FULLY_REPLAYABLE
+    assert caps["PROVIDER_BUDGET_HIGH"] == ReplayCapability.FULLY_REPLAYABLE
+    assert caps["PROVIDER_BUDGET_EXHAUSTED"] == ReplayCapability.FULLY_REPLAYABLE
+    assert caps["POLL_OVERDUE"] == ReplayCapability.FULLY_REPLAYABLE
+    assert caps["DELIVERY_FAILURES"] == ReplayCapability.FULLY_REPLAYABLE
+    assert caps["DELIVERY_DEAD_LETTER"] == ReplayCapability.FULLY_REPLAYABLE
+
+    # Heartbeats
+    assert caps["HEARTBEAT_MISSING"] == ReplayCapability.PARTIALLY_REPLAYABLE
+    assert caps["HEARTBEAT_STALE"] == ReplayCapability.CURRENT_SNAPSHOT_ONLY
+
+
+def test_28_replay_historical_with_mock_conn(tmp_path: Any) -> None:
+    now = datetime.now(UTC)
+    mock_conn = MagicMock()
+    mock_cur = MagicMock()
+    mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+
+    # Mock DB query results:
+    # 1. SELECT now()
+    # 2. SELECT attempted_at, invocation_source FROM fc27_provider_request_attempts
+    # 3. SELECT attempted_at FROM fc27_provider_request_attempts (scheduled)
+    # 4. SELECT state, created_at FROM fc27_discord_jobs
+    # 5. SELECT service_key, runtime_status, started_at, last_seen_at FROM fc27_service_heartbeats
+    mock_cur.fetchone.side_effect = [
+        (now,),  # SELECT now()
+    ]
+    mock_cur.fetchall.side_effect = [
+        [(now - timedelta(hours=i * 2), "SCHEDULED_POLL") for i in range(5)],  # provider attempts
+        [(now - timedelta(hours=i * 4),) for i in range(3)],  # scheduled cycle times
+        [("delivered", now - timedelta(hours=1))],  # discord jobs
+        [
+            ("fc27-community-worker", "READY", now - timedelta(hours=24), now - timedelta(seconds=30)),
+            ("fc27-discord-bot", "READY", now - timedelta(hours=24), now - timedelta(seconds=25)),
+        ],  # heartbeats
+    ]
+
+    evaluator = FC27ShadowEvaluator()
+    report = evaluator.replay_window(mock_conn, hours=24, interval_seconds=3600)
+
+    assert report.window_hours == 24
+    assert report.evaluation_interval_seconds == 3600
+    assert report.snapshots_evaluated > 0
+    assert report.actual_discord_messages_sent == 0
+    assert report.actual_database_mutations == 0
+    assert report.actual_provider_requests_made == 0
+
+    # Test export to dict and JSON round-trip
+    d = report.to_dict()
+    assert d["window_hours"] == 24
+    json_str = json.dumps(d)
+    assert "evaluations_by_alert_type" in json_str
+

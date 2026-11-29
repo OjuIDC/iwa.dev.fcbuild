@@ -561,3 +561,25 @@ def format_alert_notification_markdown(notification: AlertNotification) -> str:
     summary = f"**Summary**: {notification.summary}"
     meta = f"**Notification #{notification.notification_count}** (new: {str(notification.is_new).lower()})"
     return f"{header}\n{comp}\n{summary}\n{meta}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for operations alert subcommands including shadow-evaluate."""
+    import sys
+
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if not raw_args:
+        print("Usage: python -m src.fc27_operations_alerts shadow-evaluate [options]", file=sys.stderr)
+        return 1
+    if raw_args[0] == "shadow-evaluate":
+        from scripts.fc27_alert_policy_shadow import main as shadow_main
+
+        return shadow_main(raw_args[1:])
+    print(f"Unknown subcommand: {raw_args[0]}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    import sys
+
+    raise SystemExit(main())

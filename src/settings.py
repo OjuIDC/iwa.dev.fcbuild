@@ -940,6 +940,265 @@ def get_fc27_operations_alert_dispatch_max_attempts(*, strict: bool = False) -> 
     return num
 
 
+def is_fc27_operations_alert_policy_enabled(*, strict: bool = False) -> bool:
+    """Return True if production alert policy is enabled (default: False)."""
+    raw = os.getenv("FC27_OPERATIONS_ALERT_POLICY_ENABLED")
+    if raw is None or not raw.strip():
+        return False
+    val = raw.strip().lower()
+    if val in ("true", "1", "yes", "on"):
+        return True
+    if val in ("false", "0", "no", "off"):
+        return False
+    if strict:
+        raise ConfigError(
+            f"FC27_OPERATIONS_ALERT_POLICY_ENABLED must be a valid boolean, got '{raw}'"
+        )
+    return False
+
+
+def is_fc27_operations_alert_shadow_enabled(*, strict: bool = False) -> bool:
+    """Return True if alert shadow evaluation is enabled (default: False)."""
+    raw = os.getenv("FC27_OPERATIONS_ALERT_SHADOW_ENABLED")
+    if raw is None or not raw.strip():
+        return False
+    val = raw.strip().lower()
+    if val in ("true", "1", "yes", "on"):
+        return True
+    if val in ("false", "0", "no", "off"):
+        return False
+    if strict:
+        raise ConfigError(
+            f"FC27_OPERATIONS_ALERT_SHADOW_ENABLED must be a valid boolean, got '{raw}'"
+        )
+    return False
+
+
+def get_fc27_operations_alert_shadow_interval_seconds(*, strict: bool = False) -> int:
+    """Return shadow evaluation interval in seconds (default: 60, range 30..900)."""
+    raw = os.getenv("FC27_OPERATIONS_ALERT_SHADOW_INTERVAL_SECONDS")
+    if raw is None or not raw.strip():
+        return 60
+    try:
+        num = int(raw.strip())
+    except ValueError:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_ALERT_SHADOW_INTERVAL_SECONDS must be an integer between 30 and 900, got '{raw}'"
+            )
+        return 60
+    if not 30 <= num <= 900:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_ALERT_SHADOW_INTERVAL_SECONDS must be between 30 and 900, got {num}"
+            )
+        return 60
+    return num
+
+
+def get_fc27_operations_alert_deployment_grace_seconds(*, strict: bool = False) -> int:
+    """Return deployment grace period in seconds (default: 300, range 0..1800)."""
+    raw = os.getenv("FC27_OPERATIONS_ALERT_DEPLOYMENT_GRACE_SECONDS")
+    if raw is None or not raw.strip():
+        return 300
+    try:
+        num = int(raw.strip())
+    except ValueError:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_ALERT_DEPLOYMENT_GRACE_SECONDS must be an integer between 0 and 1800, got '{raw}'"
+            )
+        return 300
+    if not 0 <= num <= 1800:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_ALERT_DEPLOYMENT_GRACE_SECONDS must be between 0 and 1800, got {num}"
+            )
+        return 300
+    return num
+
+
+def get_fc27_operations_provider_budget_warning_used(*, strict: bool = False) -> int:
+    """Return provider budget warning threshold (default: 15, range 1..18)."""
+    raw = os.getenv("FC27_OPERATIONS_PROVIDER_BUDGET_WARNING_USED")
+    if raw is None or not raw.strip():
+        return 15
+    try:
+        num = int(raw.strip())
+    except ValueError:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_PROVIDER_BUDGET_WARNING_USED must be an integer between 1 and 18, got '{raw}'"
+            )
+        return 15
+    if not 1 <= num <= 18:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_PROVIDER_BUDGET_WARNING_USED must be between 1 and 18, got {num}"
+            )
+        return 15
+    return num
+
+
+def get_fc27_operations_provider_budget_critical_used(*, strict: bool = False) -> int:
+    """Return provider budget critical threshold (default: 18, range 1..18)."""
+    raw = os.getenv("FC27_OPERATIONS_PROVIDER_BUDGET_CRITICAL_USED")
+    if raw is None or not raw.strip():
+        return 18
+    try:
+        num = int(raw.strip())
+    except ValueError:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_PROVIDER_BUDGET_CRITICAL_USED must be an integer between 1 and 18, got '{raw}'"
+            )
+        return 18
+    if not 1 <= num <= 18:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_PROVIDER_BUDGET_CRITICAL_USED must be between 1 and 18, got {num}"
+            )
+        return 18
+    return num
+
+
+def get_fc27_operations_heartbeat_trigger_seconds(*, strict: bool = False) -> int:
+    """Return stale heartbeat trigger threshold in seconds (default: 300, range 60..7200)."""
+    raw = os.getenv("FC27_OPERATIONS_HEARTBEAT_TRIGGER_SECONDS")
+    if raw is None or not raw.strip():
+        return 300
+    try:
+        num = int(raw.strip())
+    except ValueError:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_HEARTBEAT_TRIGGER_SECONDS must be an integer between 60 and 7200, got '{raw}'"
+            )
+        return 300
+    if not 60 <= num <= 7200:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_HEARTBEAT_TRIGGER_SECONDS must be between 60 and 7200, got {num}"
+            )
+        return 300
+    return num
+
+
+def get_fc27_operations_heartbeat_recovery_seconds(*, strict: bool = False) -> int:
+    """Return stale heartbeat recovery threshold in seconds (default: 120, range 30..3600)."""
+    raw = os.getenv("FC27_OPERATIONS_HEARTBEAT_RECOVERY_SECONDS")
+    if raw is None or not raw.strip():
+        return 120
+    try:
+        num = int(raw.strip())
+    except ValueError:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_HEARTBEAT_RECOVERY_SECONDS must be an integer between 30 and 3600, got '{raw}'"
+            )
+        return 120
+    if not 30 <= num <= 3600:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_HEARTBEAT_RECOVERY_SECONDS must be between 30 and 3600, got {num}"
+            )
+        return 120
+    return num
+
+
+def get_fc27_operations_poll_overdue_seconds(*, strict: bool = False) -> int:
+    """Return poll overdue threshold in seconds (default: 32400 [9 hours], range 7200..172800)."""
+    raw = os.getenv("FC27_OPERATIONS_POLL_OVERDUE_SECONDS")
+    if raw is None or not raw.strip():
+        return 32400
+    try:
+        num = int(raw.strip())
+    except ValueError:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_POLL_OVERDUE_SECONDS must be an integer between 7200 and 172800, got '{raw}'"
+            )
+        return 32400
+    if not 7200 <= num <= 172800:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_POLL_OVERDUE_SECONDS must be between 7200 and 172800, got {num}"
+            )
+        return 32400
+    return num
+
+
+def get_fc27_operations_delivery_warning_seconds(*, strict: bool = False) -> int:
+    """Return delivery failure warning age threshold in seconds (default: 600, range 60..7200)."""
+    raw = os.getenv("FC27_OPERATIONS_DELIVERY_WARNING_SECONDS")
+    if raw is None or not raw.strip():
+        return 600
+    try:
+        num = int(raw.strip())
+    except ValueError:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_DELIVERY_WARNING_SECONDS must be an integer between 60 and 7200, got '{raw}'"
+            )
+        return 600
+    if not 60 <= num <= 7200:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_DELIVERY_WARNING_SECONDS must be between 60 and 7200, got {num}"
+            )
+        return 600
+    return num
+
+
+def get_fc27_operations_delivery_critical_seconds(*, strict: bool = False) -> int:
+    """Return delivery failure critical age threshold in seconds (default: 1800, range 120..14400)."""
+    raw = os.getenv("FC27_OPERATIONS_DELIVERY_CRITICAL_SECONDS")
+    if raw is None or not raw.strip():
+        return 1800
+    try:
+        num = int(raw.strip())
+    except ValueError:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_DELIVERY_CRITICAL_SECONDS must be an integer between 120 and 14400, got '{raw}'"
+            )
+        return 1800
+    if not 120 <= num <= 14400:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_DELIVERY_CRITICAL_SECONDS must be between 120 and 14400, got {num}"
+            )
+        return 1800
+    return num
+
+
+def validate_fc27_operations_alert_policy_invariants(*, strict: bool = True) -> None:
+    """Validate cross-setting invariants for production alert policy."""
+    hb_trig = get_fc27_operations_heartbeat_trigger_seconds(strict=strict)
+    hb_rec = get_fc27_operations_heartbeat_recovery_seconds(strict=strict)
+    if hb_rec >= hb_trig:
+        raise ConfigError(
+            f"FC27_OPERATIONS_HEARTBEAT_RECOVERY_SECONDS ({hb_rec}) must be strictly less than "
+            f"FC27_OPERATIONS_HEARTBEAT_TRIGGER_SECONDS ({hb_trig})"
+        )
+
+    deliv_warn = get_fc27_operations_delivery_warning_seconds(strict=strict)
+    deliv_crit = get_fc27_operations_delivery_critical_seconds(strict=strict)
+    if deliv_warn >= deliv_crit:
+        raise ConfigError(
+            f"FC27_OPERATIONS_DELIVERY_WARNING_SECONDS ({deliv_warn}) must be strictly less than "
+            f"FC27_OPERATIONS_DELIVERY_CRITICAL_SECONDS ({deliv_crit})"
+        )
+
+    b_warn = get_fc27_operations_provider_budget_warning_used(strict=strict)
+    b_crit = get_fc27_operations_provider_budget_critical_used(strict=strict)
+    if b_warn > b_crit:
+        raise ConfigError(
+            f"FC27_OPERATIONS_PROVIDER_BUDGET_WARNING_USED ({b_warn}) must be less than or equal to "
+            f"FC27_OPERATIONS_PROVIDER_BUDGET_CRITICAL_USED ({b_crit})"
+        )
+
+
 def get_fc27_discord_backfill_operator_role_ids(*, strict: bool = False) -> frozenset[str]:
     """Return allowlist of Discord Backfill Operator numeric role IDs.
 
