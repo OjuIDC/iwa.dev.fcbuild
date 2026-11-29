@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -24,8 +25,9 @@ if str(REPO_ROOT) not in sys.path:
 from src.fc27_alert_policy import (
     FC27OperationsAlertPolicy,
     FC27ShadowEvaluator,
+    adapt_operations_snapshot_to_policy_input,
 )
-from src.fc27_operations_status import parse_operations_status_snapshot
+from src.fc27_operations_status import fetch_operations_status_snapshot
 
 FORBIDDEN_MUTATING_ARGS = (
     "--apply",
@@ -54,15 +56,16 @@ def _validate_safe_output_path(output_path_str: str) -> Path:
 
 
 def _resolve_connection_uri() -> str:
-    import os
-
     from src import settings
 
+    uri = os.environ.get("POSTGRES_URI") or os.environ.get("FC27_SHADOW_URI")
+    if uri:
+        return uri
     uri = settings.read_fc27_discord_reader_uri(required=False)
     if not uri:
         uri = settings.read_secret("POSTGRES_URI", required=False)
     if not uri:
-        uri = os.environ.get("POSTGRES_URI") or os.environ.get("FC27_READER_URI")
+        uri = os.environ.get("FC27_READER_URI")
     if not uri:
         raise ValueError("No database connection URI configured (FC27_DISCORD_READER_URI or POSTGRES_URI)")
     return uri
@@ -99,6 +102,12 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     parser.add_argument(
+        "--interval-seconds",
+        type=int,
+        default=60,
+        help="Step duration in seconds for historical replay (default: 60)",
+    )
+    parser.add_argument(
         "--output",
         type=str,
         default=None,
@@ -117,36 +126,39 @@ def main(argv: list[str] | None = None) -> int:
         reader_uri = _resolve_connection_uri()
 
         with psycopg.connect(reader_uri) as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT * FROM public.fc27_get_operations_status_snapshot();")
-                row = cur.fetchone()
-                if not row or not row[0]:
-                    print("ERROR: Failed to load operations status snapshot", file=sys.stderr)
-                    return 1
-                raw_snap = row[0] if isinstance(row[0], dict) else json.loads(row[0])
+            snap = fetch_operations_status_snapshot(conn)
+            snap = adapt_operations_snapshot_to_policy_input(snap, conn=conn)
 
-            # Query durable provider attempts in rolling 24h window
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT attempted_at
-                      FROM public.fc27_provider_request_attempts
-                     WHERE attempted_at >= now() - interval '24 hours'
-                     ORDER BY attempted_at ASC;
-                    """
-                )
-                prov_attempts = [r[0] for r in cur.fetchall()]
+            # Query durable provider attempts in rolling 24h window if permitted
+            prov_attempts = None
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT attempted_at
+                          FROM public.fc27_provider_request_attempts
+                         WHERE attempted_at >= now() - interval '24 hours'
+                         ORDER BY attempted_at ASC;
+                        """
+                    )
+                    prov_attempts = [r[0] for r in cur.fetchall()]
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                prov_attempts = None
 
             # Query active alerts
             with conn.cursor() as cur:
                 cur.execute("SELECT * FROM public.fc27_get_active_operator_alerts();")
                 active_rows = cur.fetchall()
 
-        snap = parse_operations_status_snapshot(raw_snap)
         result = evaluator.evaluate_snapshot(
             snapshot=snap,
             active_alerts=active_rows,
             provider_attempts=prov_attempts,
+            conn=None,
         )
 
         report_dict = {
@@ -177,7 +189,11 @@ def main(argv: list[str] | None = None) -> int:
         reader_uri = _resolve_connection_uri()
 
         with psycopg.connect(reader_uri) as conn:
-            report = evaluator.replay_window(conn=conn, hours=args.replay_hours, interval_seconds=60)
+            report = evaluator.replay_window(
+                conn=conn,
+                hours=args.replay_hours,
+                interval_seconds=args.interval_seconds,
+            )
 
         # Print human-readable report under 2000 chars
         print(report.format_text())

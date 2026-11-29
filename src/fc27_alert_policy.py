@@ -18,15 +18,20 @@ Strict boundaries:
 
 from __future__ import annotations
 
+import copy
+import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Any
 
 from src import settings
 from src.fc27_operations_alerts import CANARY_ALERT_TYPE
-from src.fc27_operations_status import FC27OperationsStatusSnapshot
+from src.fc27_operations_status import (
+    FC27OperationsStatusSnapshot,
+    parse_operations_status_snapshot,
+)
 
 
 class AlertDecisionType(str, Enum):
@@ -915,6 +920,100 @@ class FC27ShadowReport:
         }
 
 
+def adapt_operations_snapshot_to_policy_input(
+    snapshot_or_raw: FC27OperationsStatusSnapshot | Mapping[str, Any],
+    conn: Any | None = None,
+    durable_heartbeat_status: Mapping[str, Any] | None = None,
+) -> FC27OperationsStatusSnapshot:
+    """Canonical adapter ensuring operations status snapshot has authoritative durable heartbeats.
+
+    Guarantees:
+    - Never mutates database or runtime state.
+    - If durable heartbeats are already populated and known, preserves them.
+    - If conn is provided and heartbeats are missing/unknown, fetches from
+      public.fc27_get_service_heartbeat_status() without failing closed.
+    - If durable_heartbeat_status mapping is provided directly, merges it.
+    - Eliminates false HEARTBEAT_MISSING / HEARTBEAT_STALE alerts when underlying
+      PostgreSQL durable heartbeats are healthy.
+    """
+    hb_status: Mapping[str, Any] | None = durable_heartbeat_status
+
+    if hb_status is None and conn is not None:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT public.fc27_get_service_heartbeat_status();")
+                row = cur.fetchone()
+                if row and row[0]:
+                    raw_val = row[0]
+                    hb_status = json.loads(raw_val) if isinstance(raw_val, str) else raw_val
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            hb_status = None
+
+    if isinstance(snapshot_or_raw, Mapping):
+        raw_dict = copy.deepcopy(dict(snapshot_or_raw))
+        if hb_status and isinstance(hb_status, Mapping):
+            runtime = raw_dict.setdefault("runtime", {})
+            for service in ("worker", "bot"):
+                info = hb_status.get(service) or {}
+                if info.get("known"):
+                    runtime[f"{service}_heartbeat_age_seconds"] = info.get("heartbeat_age_seconds")
+                    runtime[f"{service}_started_age_seconds"] = info.get("started_age_seconds")
+                    runtime[f"{service}_runtime_status"] = info.get("runtime_status")
+                    runtime[f"{service}_heartbeat_known"] = True
+                else:
+                    runtime[f"{service}_heartbeat_age_seconds"] = None
+                    runtime[f"{service}_heartbeat_known"] = False
+        return parse_operations_status_snapshot(raw_dict)
+
+    snap = snapshot_or_raw
+    if hb_status and isinstance(hb_status, Mapping):
+        w_info = hb_status.get("worker") or {}
+        b_info = hb_status.get("bot") or {}
+
+        updated_runtime = replace(
+            snap.runtime,
+            worker_heartbeat_known=bool(w_info.get("known", snap.runtime.worker_heartbeat_known)),
+            worker_heartbeat_age_seconds=(
+                float(w_info["heartbeat_age_seconds"])
+                if w_info.get("heartbeat_age_seconds") is not None
+                else snap.runtime.worker_heartbeat_age_seconds
+            ),
+            worker_runtime_status=(
+                w_info.get("runtime_status")
+                if w_info.get("runtime_status") is not None
+                else snap.runtime.worker_runtime_status
+            ),
+            worker_started_age_seconds=(
+                float(w_info["started_age_seconds"])
+                if w_info.get("started_age_seconds") is not None
+                else snap.runtime.worker_started_age_seconds
+            ),
+            bot_heartbeat_known=bool(b_info.get("known", snap.runtime.bot_heartbeat_known)),
+            bot_heartbeat_age_seconds=(
+                float(b_info["heartbeat_age_seconds"])
+                if b_info.get("heartbeat_age_seconds") is not None
+                else snap.runtime.bot_heartbeat_age_seconds
+            ),
+            bot_runtime_status=(
+                b_info.get("runtime_status")
+                if b_info.get("runtime_status") is not None
+                else snap.runtime.bot_runtime_status
+            ),
+            bot_started_age_seconds=(
+                float(b_info["started_age_seconds"])
+                if b_info.get("started_age_seconds") is not None
+                else snap.runtime.bot_started_age_seconds
+            ),
+        )
+        return replace(snap, runtime=updated_runtime)
+
+    return snap
+
+
 class FC27ShadowEvaluator:
     """Read-only shadow evaluation engine."""
 
@@ -927,10 +1026,17 @@ class FC27ShadowEvaluator:
         active_alerts: Sequence[Any] | None = None,
         provider_attempts: Sequence[datetime] | None = None,
         deployment_started_at: datetime | None = None,
+        conn: Any | None = None,
+        durable_heartbeat_status: Mapping[str, Any] | None = None,
     ) -> FC27AlertEvaluationResult:
         """Run shadow evaluation on a single operations status snapshot."""
+        adapted_snapshot = adapt_operations_snapshot_to_policy_input(
+            snapshot,
+            conn=conn,
+            durable_heartbeat_status=durable_heartbeat_status,
+        )
         decisions = self.policy.evaluate(
-            snapshot=snapshot,
+            snapshot=adapted_snapshot,
             active_alerts=active_alerts,
             provider_attempts=provider_attempts,
             deployment_started_at=deployment_started_at,
@@ -972,56 +1078,110 @@ class FC27ShadowEvaluator:
 
         window_start = db_now - timedelta(hours=bounded_hours)
 
-        # 1. Fetch provider attempts in window
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT attempted_at, invocation_source
-                  FROM public.fc27_provider_request_attempts
-                 WHERE attempted_at >= %s - interval '24 hours'
-                 ORDER BY attempted_at ASC;
-                """,
-                (window_start,),
-            )
-            raw_attempts = cur.fetchall()
-            all_attempts: list[datetime] = [r[0] for r in raw_attempts]
+        # 1. Fetch provider attempts in window (safe against permission failure)
+        all_attempts: list[datetime] = []
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT attempted_at, invocation_source
+                      FROM public.fc27_provider_request_attempts
+                     WHERE attempted_at >= %s - interval '24 hours'
+                     ORDER BY attempted_at ASC;
+                    """,
+                    (window_start,),
+                )
+                raw_attempts = cur.fetchall()
+                all_attempts = [r[0] for r in raw_attempts]
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            all_attempts = []
 
         # 2. Fetch completed scheduled poll cycles in window
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT attempted_at
-                  FROM public.fc27_provider_request_attempts
-                 WHERE invocation_source = 'SCHEDULED_POLL'
-                   AND attempted_at >= %s - interval '48 hours'
-                 ORDER BY attempted_at ASC;
-                """,
-                (window_start,),
-            )
-            scheduled_cycle_times: list[datetime] = [r[0] for r in cur.fetchall()]
+        scheduled_cycle_times: list[datetime] = []
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT attempted_at
+                      FROM public.fc27_provider_request_attempts
+                     WHERE invocation_source = 'SCHEDULED_POLL'
+                       AND attempted_at >= %s - interval '48 hours'
+                     ORDER BY attempted_at ASC;
+                    """,
+                    (window_start,),
+                )
+                scheduled_cycle_times = [r[0] for r in cur.fetchall()]
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            scheduled_cycle_times = []
 
         # 3. Fetch delivery jobs status
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT state, created_at
-                  FROM public.fc27_discord_jobs
-                 WHERE created_at >= %s;
-                """,
-                (window_start,),
-            )
-            job_rows = cur.fetchall()
+        job_rows: list[Any] = []
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT state, created_at
+                      FROM public.fc27_discord_jobs
+                     WHERE created_at >= %s;
+                    """,
+                    (window_start,),
+                )
+                job_rows = cur.fetchall()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            job_rows = []
 
-        # 4. Fetch service heartbeats durable snapshot
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT service_key, runtime_status, started_at, last_seen_at
-                  FROM public.fc27_service_heartbeats;
-                """
-            )
-            hb_rows = cur.fetchall()
-            hb_data = {r[0]: {"status": r[1], "started_at": r[2], "last_seen_at": r[3]} for r in hb_rows}
+        # 4. Fetch service heartbeats durable snapshot (table SELECT or helper fallback)
+        hb_data: dict[str, dict[str, Any]] = {}
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT service_key, runtime_status, started_at, last_seen_at
+                      FROM public.fc27_service_heartbeats;
+                    """
+                )
+                hb_rows = cur.fetchall()
+                hb_data = {r[0]: {"status": r[1], "started_at": r[2], "last_seen_at": r[3]} for r in hb_rows}
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT public.fc27_get_service_heartbeat_status();")
+                    row = cur.fetchone()
+                    if row and row[0]:
+                        raw_val = row[0]
+                        hb_status = json.loads(raw_val) if isinstance(raw_val, str) else raw_val
+                        for s_key, s_field in (("fc27-community-worker", "worker"), ("fc27-discord-bot", "bot")):
+                            info = hb_status.get(s_field) or {}
+                            if info.get("known"):
+                                hb_age = float(info.get("heartbeat_age_seconds") or 0.0)
+                                st_age = float(info.get("started_age_seconds") or 0.0)
+                                hb_data[s_key] = {
+                                    "status": info.get("runtime_status", "READY"),
+                                    "started_at": db_now - timedelta(seconds=st_age),
+                                    "last_seen_at": db_now - timedelta(seconds=hb_age),
+                                }
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                hb_data = {}
 
         # Track simulation state across discrete time steps
         step_delta = timedelta(seconds=bounded_interval)

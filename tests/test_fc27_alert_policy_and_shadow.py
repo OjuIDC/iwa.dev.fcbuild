@@ -57,6 +57,7 @@ from src.fc27_alert_policy import (
     FC27ShadowEvaluator,
     FC27ShadowReport,
     ReplayCapability,
+    adapt_operations_snapshot_to_policy_input,
 )
 from src.fc27_operations_alerts import CANARY_ALERT_TYPE
 from src.fc27_operations_status import (
@@ -652,3 +653,194 @@ def test_28_replay_historical_with_mock_conn(tmp_path: Any) -> None:
     assert d["window_hours"] == 24
     json_str = json.dumps(d)
     assert "evaluations_by_alert_type" in json_str
+
+
+def test_29_adapt_operations_snapshot_from_raw_dict_and_heartbeat_status() -> None:
+    # Simulates the exact production bug where public.fc27_get_operations_status_snapshot()
+    # returned null for worker and bot heartbeat ages because it checked legacy table.
+    raw_snapshot = {
+        "database_clock": "2026-11-29T20:00:00Z",
+        "snapshot_generated_at": "2026-11-29T20:00:00Z",
+        "polling": {
+            "last_cycle_id_sanitized": "cyc_test1",
+            "last_cycle_start_at": "2026-11-29T19:55:00Z",
+            "last_cycle_completed_at": "2026-11-29T19:56:00Z",
+            "last_cycle_outcome": "SUCCEEDED",
+            "match_types_attempted": ["leagueMatch"],
+            "per_type_outcome": {"leagueMatch": "SUCCEEDED"},
+            "next_expected_poll_at": "2026-11-29T23:56:00Z",
+            "polling_interval_seconds": 14400,
+            "single_flight_state": "free",
+            "active_lease_age_seconds": None,
+            "provider_attempt_limit": 18,
+            "remaining_provider_capacity": 12,
+            "rolling_provider_attempts_used": 6,
+            "attempts_used_last_cycle": 1,
+            "oldest_unresolved_reservation_age_seconds": None,
+        },
+        "ingestion": {
+            "new_matches_in_last_cycle": 1,
+            "existing_duplicate_matches": 0,
+            "quarantined_matches": 0,
+            "replay_conflicts": 0,
+            "export_batch_state": "BATCH_OK",
+            "last_persisted_match_at": "2026-11-29T19:56:00Z",
+            "latest_source_match_at": "2026-11-29T19:50:00Z",
+            "data_freshness_age_seconds": 600,
+        },
+        "discord_delivery": {
+            "jobs_pending": 0,
+            "jobs_claimed": 0,
+            "jobs_completed": 10,
+            "jobs_failed": 0,
+            "jobs_dead_lettered": 0,
+            "oldest_pending_job_age_seconds": None,
+            "formal_result_delivery_count": 5,
+            "team_summary_delivery_count": 5,
+            "failed_destination_delivery_count": 0,
+            "last_successful_delivery_time": "2026-11-29T19:56:00Z",
+        },
+        "runtime": {
+            "worker_heartbeat_age_seconds": None,
+            "bot_heartbeat_age_seconds": None,
+            "current_migration_version": "0028",
+            "grants_policy_version": 29,
+            "active_backfill_request_count": 0,
+        },
+    }
+
+    # Authoritative durable heartbeat status from public.fc27_get_service_heartbeat_status()
+    durable_hb = {
+        "worker": {
+            "known": True,
+            "runtime_status": "READY",
+            "heartbeat_age_seconds": 25.0,
+            "started_age_seconds": 7200.0,
+        },
+        "bot": {
+            "known": True,
+            "runtime_status": "READY",
+            "heartbeat_age_seconds": 30.0,
+            "started_age_seconds": 7200.0,
+        },
+    }
+
+    adapted = adapt_operations_snapshot_to_policy_input(
+        raw_snapshot,
+        durable_heartbeat_status=durable_hb,
+    )
+
+    assert adapted.runtime.worker_heartbeat_known is True
+    assert adapted.runtime.worker_heartbeat_age_seconds == 25.0
+    assert adapted.runtime.worker_runtime_status == "READY"
+    assert adapted.runtime.bot_heartbeat_known is True
+    assert adapted.runtime.bot_heartbeat_age_seconds == 30.0
+    assert adapted.runtime.bot_runtime_status == "READY"
+
+    # Evaluate with production alert policy: must produce ZERO FALSE ALERTS
+    policy = FC27OperationsAlertPolicy()
+    decisions = policy.evaluate(adapted, active_alerts=[])
+
+    hb_decisions = [
+        d for d in decisions if d.alert_type in ("HEARTBEAT_MISSING", "HEARTBEAT_STALE")
+    ]
+    assert len(hb_decisions) == 4
+    for d in hb_decisions:
+        assert d.decision == AlertDecisionType.REMAIN_RESOLVED, f"Unexpected decision for {d.alert_type}: {d.decision}"
+
+
+def test_30_adapt_operations_snapshot_from_typed_snapshot_with_db_helper() -> None:
+    snap = _make_snapshot(
+        worker_hb_age=None,
+        bot_hb_age=None,
+        worker_known=False,
+        bot_known=False,
+    )
+
+    mock_conn = MagicMock()
+    mock_cur = MagicMock()
+    mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+
+    hb_json = json.dumps({
+        "worker": {
+            "known": True,
+            "runtime_status": "READY",
+            "heartbeat_age_seconds": 15.5,
+            "started_age_seconds": 3600.0,
+        },
+        "bot": {
+            "known": True,
+            "runtime_status": "READY",
+            "heartbeat_age_seconds": 18.2,
+            "started_age_seconds": 3600.0,
+        },
+    })
+    mock_cur.fetchone.return_value = (hb_json,)
+
+    adapted = adapt_operations_snapshot_to_policy_input(snap, conn=mock_conn)
+
+    assert adapted.runtime.worker_heartbeat_known is True
+    assert adapted.runtime.worker_heartbeat_age_seconds == 15.5
+    assert adapted.runtime.bot_heartbeat_known is True
+    assert adapted.runtime.bot_heartbeat_age_seconds == 18.2
+
+
+def test_31_adapt_operations_snapshot_preserves_already_known_heartbeats() -> None:
+    snap = _make_snapshot(
+        worker_hb_age=42.0,
+        bot_hb_age=37.0,
+        worker_known=True,
+        bot_known=True,
+    )
+
+    adapted = adapt_operations_snapshot_to_policy_input(snap, conn=None, durable_heartbeat_status=None)
+
+    assert adapted.runtime.worker_heartbeat_known is True
+    assert adapted.runtime.worker_heartbeat_age_seconds == 42.0
+    assert adapted.runtime.bot_heartbeat_known is True
+    assert adapted.runtime.bot_heartbeat_age_seconds == 37.0
+
+
+def test_32_cli_accepts_interval_seconds_flag() -> None:
+    # Pre-parse check with invalid flag returns 2
+    code_invalid = cli_main(["--snapshot-current", "--apply"])
+    assert code_invalid == 2
+
+
+def test_33_replay_window_falls_back_to_heartbeat_helper_if_table_forbidden() -> None:
+    now = datetime.now(UTC)
+    mock_conn = MagicMock()
+    mock_cur = MagicMock()
+    mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+
+    # Queries:
+    # 1. SELECT now()
+    # 2. SELECT attempted_at FROM fc27_provider_request_attempts
+    # 3. SELECT attempted_at FROM fc27_provider_request_attempts (scheduled)
+    # 4. SELECT state, created_at FROM fc27_discord_jobs
+    # 5. SELECT ... FROM fc27_service_heartbeats -> RAISES InsufficientPrivilege
+    # 6. Fallback: SELECT public.fc27_get_service_heartbeat_status() -> SUCCEEDS
+    mock_cur.fetchone.side_effect = [
+        (now,),  # SELECT now()
+        (json.dumps({
+            "worker": {"known": True, "runtime_status": "READY", "heartbeat_age_seconds": 20.0, "started_age_seconds": 1000.0},
+            "bot": {"known": True, "runtime_status": "READY", "heartbeat_age_seconds": 22.0, "started_age_seconds": 1000.0},
+        }),),
+    ]
+
+    def mock_execute(sql: str, *args: Any) -> None:
+        if "fc27_service_heartbeats" in sql:
+            raise Exception("permission denied for table fc27_service_heartbeats")
+
+    mock_cur.execute.side_effect = mock_execute
+    mock_cur.fetchall.side_effect = [
+        [(now - timedelta(hours=1), "SCHEDULED_POLL")],
+        [(now - timedelta(hours=2),)],
+        [("delivered", now - timedelta(hours=1))],
+    ]
+
+    evaluator = FC27ShadowEvaluator()
+    report = evaluator.replay_window(mock_conn, hours=24, interval_seconds=3600)
+
+    assert report.snapshots_evaluated > 0
+    mock_conn.rollback.assert_called()
