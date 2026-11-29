@@ -83,6 +83,24 @@ class ProviderBudgetForecast:
     reason_category: str
 
 
+def format_provider_capacity_comparison(
+    projected_slots: int,
+    required_slots: int,
+    *,
+    is_sufficient: bool | None = None,
+) -> str:
+    """Format mathematical comparison between projected slots and required slots.
+
+    Guarantees strict mathematical truth: never emits '>=' when projected < required,
+    and never emits '<' when projected >= required.
+    """
+    comp_op = ">=" if projected_slots >= required_slots else "<"
+    if is_sufficient is None:
+        is_sufficient = projected_slots >= required_slots
+    status = "sufficient" if is_sufficient else "insufficient"
+    return f"capacity {status} ({projected_slots} projected, {projected_slots} {comp_op} {required_slots})"
+
+
 @dataclass(frozen=True)
 class FC27AlertDecision:
     """Read-only evaluation decision for one operational alert rule."""
@@ -687,75 +705,118 @@ class FC27OperationsAlertPolicy:
             "next_cycle_time": next_poll_at.isoformat() if next_poll_at else None,
         }
 
-        # Rule 4: PROVIDER_BUDGET_HIGH (WARNING)
+        # Rule 4: PROVIDER_BUDGET_HIGH & Rule 5: PROVIDER_BUDGET_EXHAUSTED
         is_active_high = ("PROVIDER_BUDGET_HIGH", "polling") in active_map
-        if forecast.should_open_high:
-            decisions.append(
-                FC27AlertDecision(
-                    alert_type="PROVIDER_BUDGET_HIGH",
-                    component="polling",
-                    severity="WARNING",
-                    decision=AlertDecisionType.KEEP_OPEN if is_active_high else AlertDecisionType.OPEN,
-                    reason_category=forecast.reason_category,
-                    summary=f"Provider budget high ({forecast.attempts_used}/{self.config.provider_budget_rolling_limit}) and next cycle capacity insufficient ({forecast.projected_slots_at_next_cycle} < {self.config.provider_budget_cycle_required})",
-                    observed_value=f"{forecast.attempts_used} used, {forecast.projected_slots_at_next_cycle} projected",
-                    trigger_threshold=f">= {self.config.provider_budget_warning_used} used and projected < {self.config.provider_budget_cycle_required}",
-                    recovery_threshold=f"projected capacity >= {self.config.provider_budget_cycle_required}",
-                    snapshot_timestamp=db_clock,
-                    projected_next_cycle_state=forecast_state,
-                )
-            )
-        else:
-            decisions.append(
-                FC27AlertDecision(
-                    alert_type="PROVIDER_BUDGET_HIGH",
-                    component="polling",
-                    severity="WARNING",
-                    decision=AlertDecisionType.RESOLVE if is_active_high else AlertDecisionType.REMAIN_RESOLVED,
-                    reason_category=forecast.reason_category,
-                    summary=f"Provider budget capacity sufficient ({forecast.projected_slots_at_next_cycle} projected >= {self.config.provider_budget_cycle_required})",
-                    observed_value=f"{forecast.attempts_used} used, {forecast.projected_slots_at_next_cycle} projected",
-                    trigger_threshold=f">= {self.config.provider_budget_warning_used} used and projected < {self.config.provider_budget_cycle_required}",
-                    recovery_threshold=f"projected capacity >= {self.config.provider_budget_cycle_required}",
-                    snapshot_timestamp=db_clock,
-                    projected_next_cycle_state=forecast_state,
-                )
-            )
-
-        # Rule 5: PROVIDER_BUDGET_EXHAUSTED (CRITICAL)
         is_active_exhausted = ("PROVIDER_BUDGET_EXHAUSTED", "polling") in active_map
-        if forecast.should_open_exhausted:
-            decisions.append(
-                FC27AlertDecision(
-                    alert_type="PROVIDER_BUDGET_EXHAUSTED",
-                    component="polling",
-                    severity="CRITICAL",
-                    decision=AlertDecisionType.KEEP_OPEN if is_active_exhausted else AlertDecisionType.OPEN,
-                    reason_category=forecast.reason_category,
-                    summary=f"Provider budget fully exhausted ({forecast.attempts_used}/{self.config.provider_budget_rolling_limit}) and required capacity cannot be obtained before next cycle",
-                    observed_value=f"{forecast.attempts_used} used, {forecast.projected_slots_at_next_cycle} projected",
-                    trigger_threshold=f"= {self.config.provider_budget_critical_used} used and next cycle blocked",
-                    recovery_threshold="sufficient capacity restored for next cycle",
-                    snapshot_timestamp=db_clock,
-                    projected_next_cycle_state=forecast_state,
+
+        if next_poll_at is None:
+            # Absence of schedule evidence yields UNKNOWN (never healthy, cannot forecast)
+            for a_type, is_active, sev in (
+                ("PROVIDER_BUDGET_HIGH", is_active_high, "WARNING"),
+                ("PROVIDER_BUDGET_EXHAUSTED", is_active_exhausted, "CRITICAL"),
+            ):
+                decisions.append(
+                    FC27AlertDecision(
+                        alert_type=a_type,
+                        component="polling",
+                        severity=sev,
+                        decision=AlertDecisionType.KEEP_OPEN if is_active else AlertDecisionType.UNKNOWN,
+                        reason_category="NO_SCHEDULE_EVIDENCE",
+                        summary="No scheduled poll cycle recorded in durable evidence; cannot forecast next cycle capacity",
+                        observed_value=f"{forecast.attempts_used} used, schedule unknown",
+                        trigger_threshold="next cycle capacity insufficient",
+                        recovery_threshold=f"projected capacity >= {self.config.provider_budget_cycle_required}",
+                        snapshot_timestamp=db_clock,
+                        projected_next_cycle_state=forecast_state,
+                    )
                 )
-            )
         else:
-            decisions.append(
-                FC27AlertDecision(
-                    alert_type="PROVIDER_BUDGET_EXHAUSTED",
-                    component="polling",
-                    severity="CRITICAL",
-                    decision=AlertDecisionType.RESOLVE if is_active_exhausted else AlertDecisionType.REMAIN_RESOLVED,
-                    reason_category=forecast.reason_category,
-                    summary=f"Provider budget not exhausted or capacity restores before next cycle ({forecast.projected_slots_at_next_cycle} projected)",
-                    observed_value=f"{forecast.attempts_used} used, {forecast.projected_slots_at_next_cycle} projected",
-                    trigger_threshold=f"= {self.config.provider_budget_critical_used} used and next cycle blocked",
-                    recovery_threshold="sufficient capacity restored for next cycle",
-                    snapshot_timestamp=db_clock,
-                    projected_next_cycle_state=forecast_state,
+            # Precedence Rule:
+            # PROVIDER_BUDGET_EXHAUSTED (CRITICAL) strictly supersedes PROVIDER_BUDGET_HIGH (WARNING).
+            # When EXHAUSTED triggers or is already active, HIGH must be SUPPRESSED.
+            if forecast.should_open_exhausted or is_active_exhausted:
+                decisions.append(
+                    FC27AlertDecision(
+                        alert_type="PROVIDER_BUDGET_HIGH",
+                        component="polling",
+                        severity="WARNING",
+                        decision=AlertDecisionType.SUPPRESSED,
+                        reason_category="SUPERSEDED_BY_EXHAUSTED",
+                        summary="Suppressed because PROVIDER_BUDGET_EXHAUSTED supersedes warning",
+                        observed_value=f"{forecast.attempts_used} used, {forecast.projected_slots_at_next_cycle} projected",
+                        trigger_threshold=f">= {self.config.provider_budget_warning_used} used and projected < {self.config.provider_budget_cycle_required}",
+                        recovery_threshold=f"projected capacity >= {self.config.provider_budget_cycle_required}",
+                        snapshot_timestamp=db_clock,
+                        suppression_reason="SUPERSEDED_BY_EXHAUSTED",
+                        projected_next_cycle_state=forecast_state,
+                    )
                 )
-            )
+            elif forecast.should_open_high:
+                decisions.append(
+                    FC27AlertDecision(
+                        alert_type="PROVIDER_BUDGET_HIGH",
+                        component="polling",
+                        severity="WARNING",
+                        decision=AlertDecisionType.KEEP_OPEN if is_active_high else AlertDecisionType.OPEN,
+                        reason_category=forecast.reason_category,
+                        summary=f"Provider budget high ({forecast.attempts_used}/{self.config.provider_budget_rolling_limit}) and next cycle {format_provider_capacity_comparison(forecast.projected_slots_at_next_cycle, self.config.provider_budget_cycle_required, is_sufficient=False)}",
+                        observed_value=f"{forecast.attempts_used} used, {forecast.projected_slots_at_next_cycle} projected",
+                        trigger_threshold=f">= {self.config.provider_budget_warning_used} used and projected < {self.config.provider_budget_cycle_required}",
+                        recovery_threshold=f"projected capacity >= {self.config.provider_budget_cycle_required}",
+                        snapshot_timestamp=db_clock,
+                        projected_next_cycle_state=forecast_state,
+                    )
+                )
+            else:
+                decisions.append(
+                    FC27AlertDecision(
+                        alert_type="PROVIDER_BUDGET_HIGH",
+                        component="polling",
+                        severity="WARNING",
+                        decision=AlertDecisionType.RESOLVE if is_active_high else AlertDecisionType.REMAIN_RESOLVED,
+                        reason_category=forecast.reason_category,
+                        summary=f"Provider budget {format_provider_capacity_comparison(forecast.projected_slots_at_next_cycle, self.config.provider_budget_cycle_required)}",
+                        observed_value=f"{forecast.attempts_used} used, {forecast.projected_slots_at_next_cycle} projected",
+                        trigger_threshold=f">= {self.config.provider_budget_warning_used} used and projected < {self.config.provider_budget_cycle_required}",
+                        recovery_threshold=f"projected capacity >= {self.config.provider_budget_cycle_required}",
+                        snapshot_timestamp=db_clock,
+                        projected_next_cycle_state=forecast_state,
+                    )
+                )
+
+            # Rule 5: PROVIDER_BUDGET_EXHAUSTED (CRITICAL)
+            if forecast.should_open_exhausted:
+                decisions.append(
+                    FC27AlertDecision(
+                        alert_type="PROVIDER_BUDGET_EXHAUSTED",
+                        component="polling",
+                        severity="CRITICAL",
+                        decision=AlertDecisionType.KEEP_OPEN if is_active_exhausted else AlertDecisionType.OPEN,
+                        reason_category=forecast.reason_category,
+                        summary=f"Provider budget fully exhausted ({forecast.attempts_used}/{self.config.provider_budget_rolling_limit}) and next cycle {format_provider_capacity_comparison(forecast.projected_slots_at_next_cycle, self.config.provider_budget_cycle_required, is_sufficient=False)}",
+                        observed_value=f"{forecast.attempts_used} used, {forecast.projected_slots_at_next_cycle} projected",
+                        trigger_threshold=f"= {self.config.provider_budget_critical_used} used and next cycle blocked",
+                        recovery_threshold="sufficient capacity restored for next cycle",
+                        snapshot_timestamp=db_clock,
+                        projected_next_cycle_state=forecast_state,
+                    )
+                )
+            else:
+                decisions.append(
+                    FC27AlertDecision(
+                        alert_type="PROVIDER_BUDGET_EXHAUSTED",
+                        component="polling",
+                        severity="CRITICAL",
+                        decision=AlertDecisionType.RESOLVE if is_active_exhausted else AlertDecisionType.REMAIN_RESOLVED,
+                        reason_category=forecast.reason_category,
+                        summary=f"Provider budget not exhausted or {format_provider_capacity_comparison(forecast.projected_slots_at_next_cycle, self.config.provider_budget_cycle_required)}",
+                        observed_value=f"{forecast.attempts_used} used, {forecast.projected_slots_at_next_cycle} projected",
+                        trigger_threshold=f"= {self.config.provider_budget_critical_used} used and next cycle blocked",
+                        recovery_threshold="sufficient capacity restored for next cycle",
+                        snapshot_timestamp=db_clock,
+                        projected_next_cycle_state=forecast_state,
+                    )
+                )
 
         # ----------------------------------------------------------------------
         # 6. DELIVERY_FAILURES & 7. DELIVERY_DEAD_LETTER

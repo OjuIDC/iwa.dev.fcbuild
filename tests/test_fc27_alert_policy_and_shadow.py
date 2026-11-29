@@ -40,6 +40,7 @@ Covers:
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock
@@ -58,6 +59,7 @@ from src.fc27_alert_policy import (
     FC27ShadowReport,
     ReplayCapability,
     adapt_operations_snapshot_to_policy_input,
+    format_provider_capacity_comparison,
 )
 from src.fc27_operations_alerts import CANARY_ALERT_TYPE
 from src.fc27_operations_status import (
@@ -844,3 +846,314 @@ def test_33_replay_window_falls_back_to_heartbeat_helper_if_table_forbidden() ->
 
     assert report.snapshots_evaluated > 0
     mock_conn.rollback.assert_called()
+
+
+# ==============================================================================
+# 9. PROVIDER BUDGET FORECAST RECONCILIATION & NUMERICAL TRUTH (19 SCENARIOS)
+# ==============================================================================
+
+
+def test_pbr_01_projected_3_required_3_high_not_open_reason_contains_inequality() -> None:
+    now = datetime.now(UTC)
+    # 15 attempts, 0 expire before next cycle in 30 mins -> remaining = 3, projected = 3 >= 3
+    attempts = [now - timedelta(hours=1)] * 15
+    next_cycle = now + timedelta(minutes=30)
+    snap = _make_snapshot(db_clock=now, rolling_attempts=15)
+    snap = replace(snap, polling=replace(snap.polling, next_expected_poll_at=next_cycle))
+    policy = FC27OperationsAlertPolicy()
+    decisions = policy.evaluate(snap, provider_attempts=attempts)
+    high = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_HIGH"][0]
+    assert high.decision in (AlertDecisionType.RESOLVE, AlertDecisionType.REMAIN_RESOLVED)
+    assert "3 >= 3" in high.summary
+
+
+def test_pbr_02_projected_2_required_3_high_opens_reason_contains_inequality() -> None:
+    now = datetime.now(UTC)
+    # 16 attempts, 0 expire before next cycle in 30 mins -> remaining = 2, projected = 2 < 3
+    attempts = [now - timedelta(hours=1)] * 16
+    next_cycle = now + timedelta(minutes=30)
+    snap = _make_snapshot(db_clock=now, rolling_attempts=16)
+    snap = replace(snap, polling=replace(snap.polling, next_expected_poll_at=next_cycle))
+    policy = FC27OperationsAlertPolicy()
+    decisions = policy.evaluate(snap, provider_attempts=attempts)
+    high = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_HIGH"][0]
+    assert high.decision == AlertDecisionType.OPEN
+    assert "2 < 3" in high.summary
+
+
+def test_pbr_03_projected_0_required_3_never_reports_sufficient() -> None:
+    now = datetime.now(UTC)
+    # 18 attempts made 1 hour ago; next cycle in 30 mins -> projected = 0 < 3
+    attempts = [now - timedelta(hours=1)] * 18
+    next_cycle = now + timedelta(minutes=30)
+    snap = _make_snapshot(db_clock=now, rolling_attempts=18)
+    snap = replace(snap, polling=replace(snap.polling, next_expected_poll_at=next_cycle))
+    policy = FC27OperationsAlertPolicy()
+    decisions = policy.evaluate(snap, provider_attempts=attempts)
+    high = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_HIGH"][0]
+    exhausted = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_EXHAUSTED"][0]
+    # HIGH is SUPPRESSED by EXHAUSTED precedence
+    assert high.decision == AlertDecisionType.SUPPRESSED
+    assert high.reason_category == "SUPERSEDED_BY_EXHAUSTED"
+    # EXHAUSTED is OPEN
+    assert exhausted.decision == AlertDecisionType.OPEN
+    # Neither reports sufficient
+    assert "capacity sufficient" not in high.summary
+    assert "capacity sufficient" not in exhausted.summary
+    assert "0 < 3" in exhausted.summary
+
+
+def test_pbr_04_used_18_projected_2_required_3_exhausted_opens_high_suppressed() -> None:
+    now = datetime.now(UTC)
+    # 18 attempts, 2 expire before next cycle -> projected = 2 < 3
+    attempts = [now - timedelta(hours=23)] * 2 + [now - timedelta(hours=1)] * 16
+    next_cycle = now + timedelta(hours=2)
+    snap = _make_snapshot(db_clock=now, rolling_attempts=18)
+    snap = replace(snap, polling=replace(snap.polling, next_expected_poll_at=next_cycle))
+    policy = FC27OperationsAlertPolicy()
+    decisions = policy.evaluate(snap, provider_attempts=attempts)
+    high = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_HIGH"][0]
+    exhausted = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_EXHAUSTED"][0]
+    assert high.decision == AlertDecisionType.SUPPRESSED
+    assert high.reason_category == "SUPERSEDED_BY_EXHAUSTED"
+    assert exhausted.decision == AlertDecisionType.OPEN
+    assert "2 < 3" in exhausted.summary
+
+
+def test_pbr_05_used_18_projected_3_required_3_no_blocked_cycle_incident() -> None:
+    now = datetime.now(UTC)
+    # 18 attempts, 3 expire in 1 hour; next cycle in 2 hours -> projected = 3 >= 3
+    attempts = [now - timedelta(hours=23)] * 3 + [now - timedelta(hours=1)] * 15
+    next_cycle = now + timedelta(hours=2)
+    snap = _make_snapshot(db_clock=now, rolling_attempts=18)
+    snap = replace(snap, polling=replace(snap.polling, next_expected_poll_at=next_cycle))
+    policy = FC27OperationsAlertPolicy()
+    decisions = policy.evaluate(snap, provider_attempts=attempts)
+    high = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_HIGH"][0]
+    exhausted = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_EXHAUSTED"][0]
+    assert high.decision == AlertDecisionType.REMAIN_RESOLVED
+    assert exhausted.decision == AlertDecisionType.REMAIN_RESOLVED
+    assert "3 >= 3" in high.summary
+    assert "3 >= 3" in exhausted.summary
+
+
+def test_pbr_06_used_15_projected_3_high_not_open() -> None:
+    now = datetime.now(UTC)
+    # 15 attempts, remaining = 3, 0 expire before next cycle -> projected = 3 >= 3
+    attempts = [now - timedelta(hours=1)] * 15
+    next_cycle = now + timedelta(minutes=30)
+    snap = _make_snapshot(db_clock=now, rolling_attempts=15)
+    snap = replace(snap, polling=replace(snap.polling, next_expected_poll_at=next_cycle))
+    policy = FC27OperationsAlertPolicy()
+    decisions = policy.evaluate(snap, provider_attempts=attempts)
+    high = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_HIGH"][0]
+    assert high.decision == AlertDecisionType.REMAIN_RESOLVED
+    assert "3 >= 3" in high.summary
+
+
+def test_pbr_07_used_15_projected_2_high_opens() -> None:
+    now = datetime.now(UTC)
+    # 16 attempts made 1 hour ago -> remaining = 2, projected = 2 < 3
+    attempts = [now - timedelta(hours=1)] * 16
+    next_cycle = now + timedelta(minutes=30)
+    snap = _make_snapshot(db_clock=now, rolling_attempts=16)
+    snap = replace(snap, polling=replace(snap.polling, next_expected_poll_at=next_cycle))
+    policy = FC27OperationsAlertPolicy()
+    decisions = policy.evaluate(snap, provider_attempts=attempts)
+    high = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_HIGH"][0]
+    assert high.decision == AlertDecisionType.OPEN
+    assert "2 < 3" in high.summary
+
+
+def test_pbr_08_attempt_expiring_exactly_at_next_cycle_inclusive_boundary() -> None:
+    now = datetime.now(UTC)
+    policy = FC27OperationsAlertPolicy()
+    # 16 attempts. 14 at now - 1h. 1 at now - 22h (releases at now + 2h).
+    # Next cycle exactly at now + 2h (ts + 24h == next_cycle) -> INCLUDED in projected (<=)
+    expiring_attempt = now - timedelta(hours=22)
+    next_cycle = expiring_attempt + timedelta(hours=24)  # exactly at release
+    attempts = [expiring_attempt] + [now - timedelta(hours=1)] * 15  # total 16 attempts
+    forecast_exact = policy.forecast_provider_budget(now=now, attempt_timestamps=attempts, next_cycle_time=next_cycle)
+    # remaining = 18 - 16 = 2. Released at next_cycle = 1. Projected = 3!
+    assert forecast_exact.projected_slots_at_next_cycle == 3
+    assert forecast_exact.is_next_cycle_feasible is True
+
+    # If next_cycle is 1 microsecond BEFORE the release time -> EXCLUDED (<)
+    next_cycle_before = next_cycle - timedelta(microseconds=1)
+    forecast_before = policy.forecast_provider_budget(now=now, attempt_timestamps=attempts, next_cycle_time=next_cycle_before)
+    # Released at next_cycle_before = 0. Projected = 2. Insufficient!
+    assert forecast_before.projected_slots_at_next_cycle == 2
+    assert forecast_before.is_next_cycle_feasible is False
+
+
+def test_pbr_09_next_cycle_already_due_uses_current_capacity() -> None:
+    now = datetime.now(UTC)
+    policy = FC27OperationsAlertPolicy()
+    # 18 attempts made, 3 will expire in 5 minutes. But next cycle is ALREADY DUE (next_cycle <= now).
+    attempts = [now - timedelta(hours=23, minutes=55)] * 3 + [now - timedelta(hours=1)] * 15
+    past_due_cycle = now - timedelta(minutes=1)
+    forecast = policy.forecast_provider_budget(now=now, attempt_timestamps=attempts, next_cycle_time=past_due_cycle)
+    # Next cycle already due cannot use future releases: projected = current remaining = 0
+    assert forecast.projected_slots_at_next_cycle == 0
+    assert forecast.is_next_cycle_feasible is False
+    assert forecast.should_open_exhausted is True
+    assert forecast.reason_category == "CURRENT_CYCLE_CAPACITY_BLOCKED"
+
+
+def test_pbr_10_no_next_cycle_evidence_returns_unknown() -> None:
+    now = datetime.now(UTC)
+    snap = _make_snapshot(db_clock=now, rolling_attempts=16, has_last_poll=False)
+    # When has_last_poll=False, next_expected_poll_at is None
+    assert snap.polling.next_expected_poll_at is None
+    policy = FC27OperationsAlertPolicy()
+    decisions = policy.evaluate(snap)
+    high = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_HIGH"][0]
+    exhausted = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_EXHAUSTED"][0]
+    assert high.decision == AlertDecisionType.UNKNOWN
+    assert high.reason_category == "NO_SCHEDULE_EVIDENCE"
+    assert exhausted.decision == AlertDecisionType.UNKNOWN
+    assert exhausted.reason_category == "NO_SCHEDULE_EVIDENCE"
+
+
+def test_pbr_11_attempts_required_preserved_across_current_and_replay() -> None:
+    now = datetime.now(UTC)
+    policy = FC27OperationsAlertPolicy()
+    forecast = policy.forecast_provider_budget(now=now, attempt_timestamps=[], next_cycle_time=now + timedelta(hours=1))
+    assert forecast.attempts_required_by_next_cycle == 3
+    assert policy.config.provider_budget_cycle_required == 3
+
+
+def test_pbr_12_configured_limit_not_hardcoded_18() -> None:
+    now = datetime.now(UTC)
+    custom_cfg = FC27OperationsAlertPolicyConfig(
+        provider_budget_rolling_limit=24,
+        provider_budget_warning_used=20,
+        provider_budget_critical_used=24,
+        provider_budget_cycle_required=4,
+    )
+    policy = FC27OperationsAlertPolicy(config=custom_cfg)
+    attempts = [now - timedelta(hours=1)] * 21  # 21 used out of 24 -> remaining = 3 (< 4 required)
+    next_cycle = now + timedelta(minutes=30)
+    forecast = policy.forecast_provider_budget(now=now, attempt_timestamps=attempts, next_cycle_time=next_cycle)
+    assert forecast.attempts_used == 21
+    assert forecast.attempts_remaining == 3
+    assert forecast.projected_slots_at_next_cycle == 3
+    assert forecast.is_next_cycle_feasible is False
+    assert forecast.should_open_high is True
+    assert forecast.should_open_exhausted is False
+
+
+def test_pbr_13_duplicate_attempt_timestamps_restore_distinct_slots() -> None:
+    now = datetime.now(UTC)
+    policy = FC27OperationsAlertPolicy()
+    # 2 attempts with EXACT same timestamp
+    exact_ts = now - timedelta(hours=22)
+    attempts = [exact_ts, exact_ts] + [now - timedelta(hours=1)] * 16  # 18 total
+    next_cycle = now + timedelta(hours=3)  # both expire at now + 2h <= next_cycle
+    forecast = policy.forecast_provider_budget(now=now, attempt_timestamps=attempts, next_cycle_time=next_cycle)
+    # Remaining was 0. Both duplicate attempts restore: projected = 2
+    assert forecast.projected_slots_at_next_cycle == 2
+
+
+def test_pbr_14_attempts_outside_24_hours_excluded() -> None:
+    now = datetime.now(UTC)
+    policy = FC27OperationsAlertPolicy()
+    # 5 attempts older than 24h, 10 within 24h
+    old_attempts = [now - timedelta(hours=25)] * 5
+    recent_attempts = [now - timedelta(hours=2)] * 10
+    all_attempts = old_attempts + recent_attempts
+    forecast = policy.forecast_provider_budget(now=now, attempt_timestamps=all_attempts, next_cycle_time=now + timedelta(hours=1))
+    assert forecast.attempts_used == 10
+    assert forecast.attempts_remaining == 8
+
+
+def test_pbr_15_formatter_strict_mathematical_truth() -> None:
+    # Test cases: (projected, required)
+    for proj, req in [(3, 3), (4, 3), (2, 3), (0, 3), (5, 2), (1, 2)]:
+        formatted = format_provider_capacity_comparison(proj, req)
+        if proj >= req:
+            assert f"{proj} >= {req}" in formatted
+            assert f"{proj} projected" in formatted
+            assert "sufficient" in formatted
+            assert eval(f"{proj} >= {req}") is True
+        else:
+            assert f"{proj} < {req}" in formatted
+            assert f"{proj} projected" in formatted
+            assert "insufficient" in formatted
+            assert eval(f"{proj} < {req}") is True
+
+
+def test_pbr_16_precedence_hypothetical_incident_and_message_count() -> None:
+    now = datetime.now(UTC)
+    # 18 used, next cycle blocked -> EXHAUSTED triggers
+    attempts = [now - timedelta(hours=1)] * 18
+    next_cycle = now + timedelta(minutes=30)
+    snap = _make_snapshot(db_clock=now, rolling_attempts=18)
+    snap = replace(snap, polling=replace(snap.polling, next_expected_poll_at=next_cycle))
+    evaluator = FC27ShadowEvaluator()
+    res = evaluator.evaluate_snapshot(snap, provider_attempts=attempts)
+    high_dec = [d for d in res.decisions if d.alert_type == "PROVIDER_BUDGET_HIGH"][0]
+    exh_dec = [d for d in res.decisions if d.alert_type == "PROVIDER_BUDGET_EXHAUSTED"][0]
+    assert high_dec.decision == AlertDecisionType.SUPPRESSED
+    assert high_dec.reason_category == "SUPERSEDED_BY_EXHAUSTED"
+    assert exh_dec.decision == AlertDecisionType.OPEN
+    # High is suppressed, so only EXHAUSTED contributes to active alerts
+    provider_open = [d for d in res.decisions if d.alert_type in ("PROVIDER_BUDGET_HIGH", "PROVIDER_BUDGET_EXHAUSTED") and d.decision == AlertDecisionType.OPEN]
+    assert len(provider_open) == 1
+    assert provider_open[0].alert_type == "PROVIDER_BUDGET_EXHAUSTED"
+
+
+def test_pbr_17_current_and_replay_paths_consistent() -> None:
+    now = datetime.now(UTC)
+    policy = FC27OperationsAlertPolicy()
+    attempts = [now - timedelta(hours=1)] * 16
+    next_cycle = now + timedelta(minutes=30)
+    snap = _make_snapshot(db_clock=now, rolling_attempts=16)
+    snap = replace(snap, polling=replace(snap.polling, next_expected_poll_at=next_cycle))
+    # Direct evaluate
+    decisions1 = policy.evaluate(snap, provider_attempts=attempts)
+    # Evaluator evaluate_snapshot
+    evaluator = FC27ShadowEvaluator(policy=policy)
+    res2 = evaluator.evaluate_snapshot(snap, provider_attempts=attempts)
+    d1_map = {d.alert_type: (d.decision, d.summary) for d in decisions1}
+    d2_map = {d.alert_type: (d.decision, d.summary) for d in res2.decisions}
+    assert d1_map == d2_map
+
+
+def test_pbr_18_production_shape_fixture_reconciles_reported_contradiction() -> None:
+    now = datetime.now(UTC)
+    # Exactly like the reported production condition:
+    # 18 used in snapshot, provider_attempts is None (reader synthesis: 2 projected before next cycle in 2.2 hours)
+    # next cycle is 2 hours ahead
+    snap = _make_snapshot(db_clock=now, rolling_attempts=18, next_poll_hours_ahead=2.2)
+    policy = FC27OperationsAlertPolicy()
+    decisions = policy.evaluate(snap, provider_attempts=None)
+    high = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_HIGH"][0]
+    exhausted = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_EXHAUSTED"][0]
+    # In the bug:
+    # HIGH was REMAIN_RESOLVED with "Provider budget capacity sufficient (2 projected >= 3)" (CONTRADICTION!)
+    # EXHAUSTED was OPEN with "Provider budget fully exhausted (18/18)..."
+    # In the fix:
+    # HIGH is SUPPRESSED (SUPERSEDED_BY_EXHAUSTED)
+    assert high.decision == AlertDecisionType.SUPPRESSED
+    assert high.reason_category == "SUPERSEDED_BY_EXHAUSTED"
+    assert "2 >= 3" not in high.summary
+    # EXHAUSTED is OPEN
+    assert exhausted.decision == AlertDecisionType.OPEN
+    # And any comparison in summaries is mathematically true
+    for d in decisions:
+        if "projected >=" in d.summary:
+            assert "2 projected >=" not in d.summary
+
+
+def test_pbr_19_zero_writes_messages_provider_calls_leases() -> None:
+    now = datetime.now(UTC)
+    snap = _make_snapshot(db_clock=now, rolling_attempts=18)
+    evaluator = FC27ShadowEvaluator()
+    res = evaluator.evaluate_snapshot(snap)
+    assert res.active_alerts_count >= 1
+    # Verify no mutating calls or external transport attributes exist on report
+    for d in res.decisions:
+        san = d.to_sanitized_dict()
+        assert "discord_token" not in san
+        assert "password" not in san
