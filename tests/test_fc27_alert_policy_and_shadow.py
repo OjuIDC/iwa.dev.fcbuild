@@ -652,4 +652,3 @@ def test_28_replay_historical_with_mock_conn(tmp_path: Any) -> None:
     assert d["window_hours"] == 24
     json_str = json.dumps(d)
     assert "evaluations_by_alert_type" in json_str
-
