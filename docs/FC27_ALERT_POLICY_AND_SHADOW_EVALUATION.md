@@ -62,12 +62,21 @@ To prevent rapid flapping when metrics fluctuate around alert thresholds:
 ### 3.3. Provider Budget Forecasting Model
 The EA Clubs provider enforcement applies a hard ceiling of 18 attempts per rolling 24-hour window. A complete all-types scheduled poll consumes 3 attempts (leagueMatch, playoffMatch, friendlyMatch).
 - **Slot Release Calculation**: Each attempt timestamp $T$ restores one available request slot at exactly $T + 24\text{ hours}$.
-- **Lookahead Projection**: Given the next scheduled poll timestamp $T_{\text{next}}$, the engine calculates:
+- **Lookahead Projection & Boundary Semantics**: Given the next scheduled poll timestamp $T_{\text{next}}$, the engine calculates:
   $$S_{\text{projected}} = S_{\text{immediate}} + \sum_{i} \mathbf{1}_{\{T_i + 24\text{h} \le T_{\text{next}}\}}$$
-- **Decision Matrix**:
+  The boundary is strictly inclusive ($\le T_{\text{next}}$); an attempt expiring exactly at the scheduled next cycle timestamp restores capacity for that cycle.
+- **Decision Matrix & Precedence Rule**:
+  - **Exhaustion Precedence**: `PROVIDER_BUDGET_EXHAUSTED` (`CRITICAL`) strictly supersedes `PROVIDER_BUDGET_HIGH` (`WARNING`). When `PROVIDER_BUDGET_EXHAUSTED` triggers or is already active, `PROVIDER_BUDGET_HIGH` is marked `SUPPRESSED` (`decision=SUPPRESSED`, `reason_category="SUPERSEDED_BY_EXHAUSTED"`), ensuring hypothetical alert and message counts are not duplicated or contradictory.
   - If used $\ge 15$, but $S_{\text{projected}} \ge 3$: Budget status is **NORMAL** (no warning).
-  - If used $\ge 15$, and $S_{\text{projected}} < 3$: Triggers `PROVIDER_BUDGET_HIGH` (`WARNING`).
-  - If used $= 18$, and next cycle is due before 1 slot is restored: Triggers `PROVIDER_BUDGET_EXHAUSTED` (`CRITICAL`).
+  - If used $\ge 15$, and $S_{\text{projected}} < 3$: Triggers `PROVIDER_BUDGET_HIGH` (`WARNING`), unless superseded by `PROVIDER_BUDGET_EXHAUSTED`.
+  - If used $= 18$, and next cycle is due before required capacity restores: Triggers `PROVIDER_BUDGET_EXHAUSTED` (`CRITICAL`).
+- **Formatting Truth and Strict Inequality Derivation**:
+  - Comparison strings in evaluation summaries are dynamically derived via `format_provider_capacity_comparison`:
+    - When projected $\ge$ required: `capacity sufficient ({projected} projected >= {required})`
+    - When projected $<$ required: `capacity insufficient ({projected} projected < {required})`
+  - Eliminates hardcoded `>=` templates and guarantees that every displayed mathematical comparison evaluates to true.
+- **Absence of Schedule Evidence**:
+  - When no next scheduled cycle timestamp is recorded in durable evidence ($T_{\text{next}}$ is `None`), the evaluator returns `UNKNOWN` with `reason_category="NO_SCHEDULE_EVIDENCE"` rather than falsely assuming either capacity sufficiency or block.
 
 ---
 
