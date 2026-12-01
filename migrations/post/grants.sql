@@ -1,4 +1,4 @@
--- grants-policy-version: 29
+-- grants-policy-version: 30
 DO $$
 BEGIN
     IF to_regclass('public.graph_threads') IS NOT NULL THEN
@@ -1479,6 +1479,18 @@ BEGIN
                  fc27_player_dev_writer, fc27_discord_reader;
         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fc27_match_results_writer') THEN
             EXECUTE 'GRANT EXECUTE ON FUNCTION public.fc27_resolve_operations_alert_canary() TO fc27_match_results_writer';
+        END IF;
+    END IF;
+
+    -- Migration 0029: bounded read-only provider-attempt timing evidence for shadow forecasting.
+    -- Grants Policy 30. Only the least-privilege shadow reader may execute; no table SELECT is
+    -- granted, and no other runtime role (nor PUBLIC) receives EXECUTE.
+    IF to_regprocedure('public.fc27_get_provider_attempt_timing_evidence(integer)') IS NOT NULL THEN
+        REVOKE ALL ON FUNCTION public.fc27_get_provider_attempt_timing_evidence(INTEGER)
+            FROM PUBLIC, fc27_app, fc27_dispatch, fc27_relay, fc27_poll_writer,
+                 fc27_player_dev_writer, fc27_discord_reader;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fc27_discord_reader') THEN
+            EXECUTE 'GRANT EXECUTE ON FUNCTION public.fc27_get_provider_attempt_timing_evidence(INTEGER) TO fc27_discord_reader';
         END IF;
     END IF;
 END $$;

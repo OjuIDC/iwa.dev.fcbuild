@@ -427,8 +427,8 @@ def test_09_postgres_saver_tables_unchanged(pg_db_migrated) -> None:
 
 def test_10_grants_policy_version_14_recorded(pg_db_migrated) -> None:
     """10. Current grants policy version is recorded in public.schema_policy_versions."""
-    assert GRANTS_POLICY_VERSION == 29
-    assert GRANTS_POLICY.version == 29
+    assert GRANTS_POLICY_VERSION == 30
+    assert GRANTS_POLICY.version == 30
     with psycopg.connect(pg_db_migrated.admin) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -440,7 +440,7 @@ def test_10_grants_policy_version_14_recorded(pg_db_migrated) -> None:
             )
             row = cur.fetchone()
             assert row is not None
-            assert row[0] == 29
+            assert row[0] == 30
             assert row[1] == GRANTS_POLICY.sha256
             assert row[2] == "fc27_migrator"
 
