@@ -531,4 +531,4 @@ def test_14_migration_0028_upgrade_and_idempotency(pg_db: Any) -> None:
     with psycopg.connect(pg_db.admin) as conn:
         assert verify_postconditions(conn) == []
         max_v = conn.execute("SELECT MAX(version) FROM public.schema_migrations").fetchone()[0]
-        assert max_v == "0028"
+        assert max_v == "0029"

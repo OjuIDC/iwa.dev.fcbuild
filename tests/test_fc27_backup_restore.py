@@ -105,7 +105,7 @@ def test_backup_manifest_records_counts_and_sha256_hash(
     assert loaded["migration_version"] == EXPECTED_MIGRATION_VERSION
     assert loaded["provider_id"] == "fc-clubs-api-community-v1"
     assert loaded["table_counts"] == {
-        "schema_migrations": 28,
+        "schema_migrations": 29,
         "fc27_provider_request_attempts": 0,
         "schema_policy_versions": 1,
         "fc27_clubs": 1,
