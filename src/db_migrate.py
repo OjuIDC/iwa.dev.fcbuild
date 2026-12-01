@@ -19,7 +19,7 @@ class GrantsPolicy:
     version: int
     sha256: str
 
-GRANTS_POLICY_VERSION = 29
+GRANTS_POLICY_VERSION = 30
 
 
 def _compute_grants_sha256() -> str:
@@ -1692,6 +1692,77 @@ def verify_postconditions(conn: psycopg.Connection) -> list[str]:
                     p_cfg = " ".join(p_config) if p_config else ""
                     if "search_path=pg_catalog, pg_temp" not in p_cfg:
                         violations.append(f"{canary_proc}_search_path")
+
+        # check Migration 0029 bounded provider-attempt timing evidence function (Grants Policy 30)
+        cur.execute("SELECT to_regclass('public.schema_migrations')")
+        row = cur.fetchone()
+        if row and row[0] is not None:
+            cur.execute("SELECT 1 FROM public.schema_migrations WHERE version = '0029'")
+            has_0029 = cur.fetchone() is not None
+        else:
+            has_0029 = False
+
+        if has_0029:
+            cur.execute(
+                """
+                SELECT p.oid, p.prosecdef, p.proowner::regrole::text, p.proconfig
+                FROM pg_proc p
+                JOIN pg_namespace n ON n.oid = p.pronamespace
+                WHERE n.nspname = 'public'
+                  AND p.proname = 'fc27_get_provider_attempt_timing_evidence'
+                """
+            )
+            pte_row = cur.fetchone()
+            if not pte_row:
+                violations.append("missing_fc27_get_provider_attempt_timing_evidence")
+            else:
+                pte_oid, pte_secdef, pte_owner, pte_config = pte_row
+                if not pte_secdef:
+                    violations.append("provider_timing_evidence_not_secdef")
+                if pte_owner != "fc27_owner":
+                    violations.append("provider_timing_evidence_not_owner")
+                pte_cfg = " ".join(pte_config) if pte_config else ""
+                if "search_path=pg_catalog, pg_temp" not in pte_cfg:
+                    violations.append("provider_timing_evidence_search_path")
+
+                cur.execute("SELECT has_function_privilege('public', %s, 'EXECUTE')", (pte_oid,))
+                pte_pub = cur.fetchone()
+                if pte_pub and pte_pub[0]:
+                    violations.append("provider_timing_evidence_public_exec")
+
+                for pte_role in (
+                    "fc27_app",
+                    "fc27_dispatch",
+                    "fc27_relay",
+                    "fc27_poll_writer",
+                    "fc27_player_dev_writer",
+                    "fc27_match_results_writer",
+                ):
+                    cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (pte_role,))
+                    if not cur.fetchone():
+                        continue
+                    cur.execute("SELECT has_function_privilege(%s, %s, 'EXECUTE')", (pte_role, pte_oid))
+                    pte_role_exec = cur.fetchone()
+                    if pte_role_exec and pte_role_exec[0]:
+                        violations.append(f"provider_timing_evidence_{pte_role}_exec")
+
+                # Least privilege: the shadow reader must execute the bounded function
+                # but must NOT gain direct table SELECT on the underlying attempt table.
+                cur.execute("SELECT 1 FROM pg_roles WHERE rolname = 'fc27_discord_reader'")
+                if cur.fetchone():
+                    cur.execute(
+                        "SELECT has_function_privilege('fc27_discord_reader', %s, 'EXECUTE')",
+                        (pte_oid,),
+                    )
+                    pte_reader_exec = cur.fetchone()
+                    if not (pte_reader_exec and pte_reader_exec[0]):
+                        violations.append("provider_timing_evidence_reader_missing_exec")
+                    cur.execute(
+                        "SELECT has_table_privilege('fc27_discord_reader', 'public.fc27_provider_request_attempts', 'SELECT')"
+                    )
+                    pte_reader_tbl = cur.fetchone()
+                    if pte_reader_tbl and pte_reader_tbl[0]:
+                        violations.append("provider_timing_evidence_reader_table_select_forbidden")
     return violations
 
 def check_runtime_posture(conn: psycopg.Connection) -> list[str]:

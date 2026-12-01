@@ -33,6 +33,55 @@ from src.fc27_operations_status import (
     parse_operations_status_snapshot,
 )
 
+AUTHORITATIVE_ATTEMPT_TIMING_UNAVAILABLE = "AUTHORITATIVE_ATTEMPT_TIMING_UNAVAILABLE"
+PROVIDER_EVIDENCE_WINDOW_MIN_HOURS = 1
+PROVIDER_EVIDENCE_WINDOW_MAX_HOURS = 168
+# Provider forecasts use a 24h trailing rolling window per evaluated step.
+PROVIDER_ROLLING_WINDOW_HOURS = 24
+# Poll-schedule history is a DISTINCT requirement (documented minimum lookback).
+# It must never be derived from the 24h provider rolling window.
+POLL_SCHEDULE_LOOKBACK_HOURS = 48
+# Replay warm-up reason: the full trailing provider window is not yet covered.
+INCOMPLETE_TRAILING_PROVIDER_WINDOW = "INCOMPLETE_TRAILING_PROVIDER_WINDOW"
+
+
+def fetch_provider_attempt_timing_evidence(
+    conn: Any,
+    window_hours: int = 24,
+) -> list[datetime] | None:
+    """Fetch authoritative provider-attempt timing evidence for forecasting.
+
+    Reads exclusively through the bounded SECURITY DEFINER function
+    ``public.fc27_get_provider_attempt_timing_evidence`` so the least-privilege shadow
+    reader never requires direct table SELECT on ``fc27_provider_request_attempts``.
+
+    Returns:
+        * ``list[datetime]``: authoritative attempt timestamps (possibly empty for a genuine
+          zero-attempt window) when authoritative evidence is available.
+        * ``None``: authoritative evidence is unavailable (function absent, permission
+          denied, or query error). Callers MUST treat ``None`` as UNKNOWN and MUST NOT
+          synthesize attempt timestamps.
+    """
+    bounded = max(
+        PROVIDER_EVIDENCE_WINDOW_MIN_HOURS,
+        min(PROVIDER_EVIDENCE_WINDOW_MAX_HOURS, int(window_hours)),
+    )
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT attempted_at FROM public.fc27_get_provider_attempt_timing_evidence(%s) "
+                "ORDER BY attempted_at ASC;",
+                (bounded,),
+            )
+            rows = cur.fetchall()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None
+    return [row[0] for row in rows]
+
 
 class AlertDecisionType(str, Enum):
     """Evaluation decision for an alert condition."""
@@ -676,34 +725,13 @@ class FC27OperationsAlertPolicy:
         # ----------------------------------------------------------------------
         # 4. PROVIDER_BUDGET_HIGH & 5. PROVIDER_BUDGET_EXHAUSTED
         # ----------------------------------------------------------------------
-        # Determine attempt timestamps to use for forecast
-        attempts_list = list(provider_attempts) if provider_attempts is not None else []
+        # Authoritative attempt timing evidence: NEVER synthesize timestamps. When the
+        # bounded evidence function is unavailable, provider-budget rules MUST return
+        # UNKNOWN rather than fabricating an even-distribution forecast (which previously
+        # produced false-positive PROVIDER_BUDGET_EXHAUSTED decisions).
+        attempts_available = provider_attempts is not None
+        attempts_list = list(provider_attempts) if attempts_available else []
         next_poll_at = snapshot.polling.next_expected_poll_at
-
-        # If attempts_list was not supplied explicitly, synthesize from snapshot counts
-        if provider_attempts is None:
-            # In the absence of detailed attempt timestamps, use snapshot rolling count
-            used_from_snap = snapshot.polling.rolling_provider_attempts_used
-            # Synthesize evenly distributed recent attempts within rolling window for conservative forecast
-            attempts_list = [
-                db_clock - timedelta(hours=i * (24.0 / max(1, used_from_snap)))
-                for i in range(used_from_snap)
-            ]
-
-        forecast = self.forecast_provider_budget(
-            now=db_clock,
-            attempt_timestamps=attempts_list,
-            next_cycle_time=next_poll_at,
-        )
-
-        forecast_state = {
-            "attempts_used": forecast.attempts_used,
-            "attempts_remaining": forecast.attempts_remaining,
-            "projected_slots_at_next_cycle": forecast.projected_slots_at_next_cycle,
-            "is_next_cycle_feasible": forecast.is_next_cycle_feasible,
-            "reason_category": forecast.reason_category,
-            "next_cycle_time": next_poll_at.isoformat() if next_poll_at else None,
-        }
 
         # Rule 4: PROVIDER_BUDGET_HIGH & Rule 5: PROVIDER_BUDGET_EXHAUSTED
         is_active_high = ("PROVIDER_BUDGET_HIGH", "polling") in active_map
@@ -711,6 +739,11 @@ class FC27OperationsAlertPolicy:
 
         if next_poll_at is None:
             # Absence of schedule evidence yields UNKNOWN (never healthy, cannot forecast)
+            schedule_observed = (
+                f"{len(attempts_list)} attempt timestamps, schedule unknown"
+                if attempts_available
+                else "attempt timing unavailable, schedule unknown"
+            )
             for a_type, is_active, sev in (
                 ("PROVIDER_BUDGET_HIGH", is_active_high, "WARNING"),
                 ("PROVIDER_BUDGET_EXHAUSTED", is_active_exhausted, "CRITICAL"),
@@ -723,14 +756,49 @@ class FC27OperationsAlertPolicy:
                         decision=AlertDecisionType.KEEP_OPEN if is_active else AlertDecisionType.UNKNOWN,
                         reason_category="NO_SCHEDULE_EVIDENCE",
                         summary="No scheduled poll cycle recorded in durable evidence; cannot forecast next cycle capacity",
-                        observed_value=f"{forecast.attempts_used} used, schedule unknown",
+                        observed_value=schedule_observed,
                         trigger_threshold="next cycle capacity insufficient",
                         recovery_threshold=f"projected capacity >= {self.config.provider_budget_cycle_required}",
                         snapshot_timestamp=db_clock,
-                        projected_next_cycle_state=forecast_state,
+                        projected_next_cycle_state={"reason_category": "NO_SCHEDULE_EVIDENCE"},
+                    )
+                )
+        elif not attempts_available:
+            # Authoritative attempt timing evidence unavailable: UNKNOWN, never synthesize.
+            for a_type, is_active, sev in (
+                ("PROVIDER_BUDGET_HIGH", is_active_high, "WARNING"),
+                ("PROVIDER_BUDGET_EXHAUSTED", is_active_exhausted, "CRITICAL"),
+            ):
+                decisions.append(
+                    FC27AlertDecision(
+                        alert_type=a_type,
+                        component="polling",
+                        severity=sev,
+                        decision=AlertDecisionType.KEEP_OPEN if is_active else AlertDecisionType.UNKNOWN,
+                        reason_category=AUTHORITATIVE_ATTEMPT_TIMING_UNAVAILABLE,
+                        summary="Authoritative provider attempt timing evidence unavailable; provider budget capacity cannot be forecast",
+                        observed_value="attempt timing unavailable",
+                        trigger_threshold=f"= {self.config.provider_budget_critical_used} used and next cycle blocked",
+                        recovery_threshold="sufficient capacity restored for next cycle",
+                        snapshot_timestamp=db_clock,
+                        projected_next_cycle_state={"reason_category": AUTHORITATIVE_ATTEMPT_TIMING_UNAVAILABLE},
                     )
                 )
         else:
+            forecast = self.forecast_provider_budget(
+                now=db_clock,
+                attempt_timestamps=attempts_list,
+                next_cycle_time=next_poll_at,
+            )
+            forecast_state = {
+                "attempts_used": forecast.attempts_used,
+                "attempts_remaining": forecast.attempts_remaining,
+                "projected_slots_at_next_cycle": forecast.projected_slots_at_next_cycle,
+                "is_next_cycle_feasible": forecast.is_next_cycle_feasible,
+                "reason_category": forecast.reason_category,
+                "next_cycle_time": next_poll_at.isoformat() if next_poll_at else None,
+            }
+
             # Precedence Rule:
             # PROVIDER_BUDGET_EXHAUSTED (CRITICAL) strictly supersedes PROVIDER_BUDGET_HIGH (WARNING).
             # When EXHAUSTED triggers or is already active, HIGH must be SUPPRESSED.
@@ -926,6 +994,7 @@ class FC27ShadowReport:
     actual_discord_messages_sent: int = 0
     actual_database_mutations: int = 0
     actual_provider_requests_made: int = 0
+    provider_incomplete_window_intervals: int = 0
 
     def format_text(self) -> str:
         """Format clean, sanitized text summary under 2000 characters."""
@@ -1139,48 +1208,43 @@ class FC27ShadowEvaluator:
 
         window_start = db_now - timedelta(hours=bounded_hours)
 
-        # 1. Fetch provider attempts in window (safe against permission failure)
-        all_attempts: list[datetime] = []
+        # 1. Fetch authoritative provider-attempt timing evidence via the bounded,
+        #    least-privilege SECURITY DEFINER function. NEVER synthesize timestamps.
+        #
+        #    Evidence horizon: request the function's maximum bounded horizon (168h).
+        #    This serves two DISTINCT requirements without conflating their windows:
+        #      * provider rolling-budget forecasts: a 24h trailing window per step
+        #        (PROVIDER_ROLLING_WINDOW_HOURS); and
+        #      * poll-schedule history: locate the latest scheduled cycle before the
+        #        replay start (documented minimum POLL_SCHEDULE_LOOKBACK_HOURS=48h; we
+        #        look up to the 168h cap so genuine long outages are still detected).
+        #    If a required cycle or trailing window predates the available horizon, the
+        #    affected rule is treated as UNKNOWN (never fabricated, never zero-assumed).
+        evidence_window_hours = PROVIDER_EVIDENCE_WINDOW_MAX_HOURS
+        evidence_coverage_start = db_now - timedelta(hours=evidence_window_hours)
+        attempt_rows: list[Any] | None
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    """
-                    SELECT attempted_at, invocation_source
-                      FROM public.fc27_provider_request_attempts
-                     WHERE attempted_at >= %s - interval '24 hours'
-                     ORDER BY attempted_at ASC;
-                    """,
-                    (window_start,),
+                    "SELECT attempted_at, invocation_source "
+                    "FROM public.fc27_get_provider_attempt_timing_evidence(%s) "
+                    "ORDER BY attempted_at ASC;",
+                    (evidence_window_hours,),
                 )
-                raw_attempts = cur.fetchall()
-                all_attempts = [r[0] for r in raw_attempts]
+                attempt_rows = cur.fetchall()
         except Exception:
             try:
                 conn.rollback()
             except Exception:
                 pass
-            all_attempts = []
+            attempt_rows = None
 
-        # 2. Fetch completed scheduled poll cycles in window
-        scheduled_cycle_times: list[datetime] = []
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT attempted_at
-                      FROM public.fc27_provider_request_attempts
-                     WHERE invocation_source = 'SCHEDULED_POLL'
-                       AND attempted_at >= %s - interval '48 hours'
-                     ORDER BY attempted_at ASC;
-                    """,
-                    (window_start,),
-                )
-                scheduled_cycle_times = [r[0] for r in cur.fetchall()]
-        except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
+        attempts_available = attempt_rows is not None
+        if attempts_available:
+            all_attempts: list[datetime] = [r[0] for r in attempt_rows]
+            scheduled_cycle_times: list[datetime] = [r[0] for r in attempt_rows if r[1] == "SCHEDULED_POLL"]
+        else:
+            all_attempts = []
             scheduled_cycle_times = []
 
         # 3. Fetch delivery jobs status
@@ -1247,6 +1311,7 @@ class FC27ShadowEvaluator:
         # Track simulation state across discrete time steps
         step_delta = timedelta(seconds=bounded_interval)
         current_time = window_start + step_delta
+        provider_incomplete_window_intervals = 0
 
         eval_counts: dict[str, dict[str, int]] = {
             a_type: {"OPEN": 0, "KEEP_OPEN": 0, "RESOLVE": 0, "REMAIN_RESOLVED": 0, "SUPPRESSED": 0, "UNKNOWN": 0}
@@ -1263,20 +1328,33 @@ class FC27ShadowEvaluator:
         while current_time <= db_now:
             snapshots_count += 1
 
-            # Sub-slice attempts in 24h rolling window at current_time
-            step_attempts = [ts for ts in all_attempts if ts > (current_time - timedelta(hours=24)) and ts <= current_time]
+            # Provider rolling 24h window at current_time. The forecast is authoritative
+            # ONLY once the full trailing window is covered by fetched evidence.
+            provider_window_start_required = current_time - timedelta(hours=PROVIDER_ROLLING_WINDOW_HOURS)
+            provider_evidence_complete = (
+                attempts_available and evidence_coverage_start <= provider_window_start_required
+            )
+            step_attempts = [
+                ts for ts in all_attempts if ts > provider_window_start_required and ts <= current_time
+            ]
 
-            # Last completed scheduled poll cycle before current_time
+            # Last completed scheduled poll cycle before current_time (poll lookback is
+            # independent of the provider rolling window; history fetched up to 168h).
             recent_completed = [ts for ts in scheduled_cycle_times if ts <= current_time]
             last_completed = recent_completed[-1] if recent_completed else None
             next_expected = (last_completed + timedelta(hours=4)) if last_completed else None
 
-            # Forecast budget
-            forecast = self.policy.forecast_provider_budget(
-                now=current_time,
-                attempt_timestamps=step_attempts,
-                next_cycle_time=next_expected,
-            )
+            # Authoritative forecast only when evidence is complete and a schedule exists.
+            forecast = None
+            if attempts_available and not provider_evidence_complete:
+                # Warm-up: never treat partial evidence as authoritative or as zero usage.
+                provider_incomplete_window_intervals += 1
+            elif provider_evidence_complete and next_expected is not None:
+                forecast = self.policy.forecast_provider_budget(
+                    now=current_time,
+                    attempt_timestamps=step_attempts,
+                    next_cycle_time=next_expected,
+                )
 
             # Check jobs created by current_time
             failed_jobs_count = sum(1 for r in job_rows if r[0] == "failed" and r[1] <= current_time)
@@ -1285,20 +1363,24 @@ class FC27ShadowEvaluator:
             # Evaluate each real rule hypothetically
             step_decisions: list[tuple[str, str, AlertDecisionType]] = []
 
-            # 1. Budget rules
-            is_active_high = ("PROVIDER_BUDGET_HIGH", "polling") in active_hypothetical
-            if forecast.should_open_high:
-                dec = AlertDecisionType.KEEP_OPEN if is_active_high else AlertDecisionType.OPEN
+            # 1. Budget rules (UNKNOWN when authoritative timing or schedule evidence is missing)
+            if forecast is None:
+                step_decisions.append(("PROVIDER_BUDGET_HIGH", "polling", AlertDecisionType.UNKNOWN))
+                step_decisions.append(("PROVIDER_BUDGET_EXHAUSTED", "polling", AlertDecisionType.UNKNOWN))
             else:
-                dec = AlertDecisionType.RESOLVE if is_active_high else AlertDecisionType.REMAIN_RESOLVED
-            step_decisions.append(("PROVIDER_BUDGET_HIGH", "polling", dec))
+                is_active_high = ("PROVIDER_BUDGET_HIGH", "polling") in active_hypothetical
+                if forecast.should_open_high:
+                    dec = AlertDecisionType.KEEP_OPEN if is_active_high else AlertDecisionType.OPEN
+                else:
+                    dec = AlertDecisionType.RESOLVE if is_active_high else AlertDecisionType.REMAIN_RESOLVED
+                step_decisions.append(("PROVIDER_BUDGET_HIGH", "polling", dec))
 
-            is_active_ex = ("PROVIDER_BUDGET_EXHAUSTED", "polling") in active_hypothetical
-            if forecast.should_open_exhausted:
-                dec = AlertDecisionType.KEEP_OPEN if is_active_ex else AlertDecisionType.OPEN
-            else:
-                dec = AlertDecisionType.RESOLVE if is_active_ex else AlertDecisionType.REMAIN_RESOLVED
-            step_decisions.append(("PROVIDER_BUDGET_EXHAUSTED", "polling", dec))
+                is_active_ex = ("PROVIDER_BUDGET_EXHAUSTED", "polling") in active_hypothetical
+                if forecast.should_open_exhausted:
+                    dec = AlertDecisionType.KEEP_OPEN if is_active_ex else AlertDecisionType.OPEN
+                else:
+                    dec = AlertDecisionType.RESOLVE if is_active_ex else AlertDecisionType.REMAIN_RESOLVED
+                step_decisions.append(("PROVIDER_BUDGET_EXHAUSTED", "polling", dec))
 
             # 2. Poll overdue
             is_active_poll = ("POLL_OVERDUE", "polling") in active_hypothetical
@@ -1376,4 +1458,5 @@ class FC27ShadowEvaluator:
             actual_discord_messages_sent=0,
             actual_database_mutations=0,
             actual_provider_requests_made=0,
+            provider_incomplete_window_intervals=provider_incomplete_window_intervals,
         )

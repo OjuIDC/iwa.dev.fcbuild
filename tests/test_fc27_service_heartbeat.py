@@ -298,8 +298,8 @@ def _raw_snapshot(worker_age, bot_age, worker_known=False, bot_known=False, work
             "bot_heartbeat_known": bot_known,
             "worker_runtime_status": worker_rt,
             "bot_runtime_status": bot_rt,
-            "current_migration_version": "0028_fc27_operations_alert_canary.sql",
-            "grants_policy_version": 29,
+            "current_migration_version": "0029_fc27_provider_budget_forecast_evidence.sql",
+            "grants_policy_version": 30,
             "active_backfill_request_count": 0,
         },
     }

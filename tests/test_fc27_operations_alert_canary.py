@@ -355,8 +355,8 @@ def test_10_evaluator_cannot_create_canary(pg_db_migrated: Any, canary_destinati
         "runtime": {
             "worker_heartbeat_age_seconds": 600.0,
             "bot_heartbeat_age_seconds": 600.0,
-            "current_migration_version": "0028_fc27_operations_alert_canary.sql",
-            "grants_policy_version": 29,
+            "current_migration_version": "0029_fc27_provider_budget_forecast_evidence.sql",
+            "grants_policy_version": 30,
             "active_backfill_request_count": 0,
         },
     }
@@ -481,7 +481,7 @@ def test_12_message_formatting_privacy() -> None:
 
 def test_13_least_privilege_grants_policy_29(pg_db_migrated: Any, canary_destination: str) -> None:
     """13. Grants Policy 29: fc27_match_results_writer has EXECUTE, other roles are denied."""
-    assert GRANTS_POLICY_VERSION == 29
+    assert GRANTS_POLICY_VERSION == 30
 
     # Writer can execute open and resolve
     with psycopg.connect(pg_db_migrated.match_results_writer) as wconn:
@@ -531,4 +531,4 @@ def test_14_migration_0028_upgrade_and_idempotency(pg_db: Any) -> None:
     with psycopg.connect(pg_db.admin) as conn:
         assert verify_postconditions(conn) == []
         max_v = conn.execute("SELECT MAX(version) FROM public.schema_migrations").fetchone()[0]
-        assert max_v == "0028"
+        assert max_v == "0029"

@@ -503,7 +503,8 @@ def test_22_quiet_no_new_match_cycle_remains_healthy() -> None:
     # 0 new matches in cycle is normal and healthy
     snap = _make_snapshot()
     policy = FC27OperationsAlertPolicy()
-    decisions = policy.evaluate(snap)
+    # Authoritative (empty) attempt evidence keeps provider rules resolved, not UNKNOWN.
+    decisions = policy.evaluate(snap, provider_attempts=[])
 
     for d in decisions:
         assert d.decision in (AlertDecisionType.REMAIN_RESOLVED, AlertDecisionType.RESOLVE)
@@ -631,8 +632,7 @@ def test_28_replay_historical_with_mock_conn(tmp_path: Any) -> None:
         (now,),  # SELECT now()
     ]
     mock_cur.fetchall.side_effect = [
-        [(now - timedelta(hours=i * 2), "SCHEDULED_POLL") for i in range(5)],  # provider attempts
-        [(now - timedelta(hours=i * 4),) for i in range(3)],  # scheduled cycle times
+        [(now - timedelta(hours=i * 2), "SCHEDULED_POLL") for i in range(5)],  # bounded timing evidence
         [("delivered", now - timedelta(hours=1))],  # discord jobs
         [
             ("fc27-community-worker", "READY", now - timedelta(hours=24), now - timedelta(seconds=30)),
@@ -706,7 +706,7 @@ def test_29_adapt_operations_snapshot_from_raw_dict_and_heartbeat_status() -> No
             "worker_heartbeat_age_seconds": None,
             "bot_heartbeat_age_seconds": None,
             "current_migration_version": "0028",
-            "grants_policy_version": 29,
+            "grants_policy_version": 30,
             "active_backfill_request_count": 0,
         },
     }
@@ -836,9 +836,8 @@ def test_33_replay_window_falls_back_to_heartbeat_helper_if_table_forbidden() ->
 
     mock_cur.execute.side_effect = mock_execute
     mock_cur.fetchall.side_effect = [
-        [(now - timedelta(hours=1), "SCHEDULED_POLL")],
-        [(now - timedelta(hours=2),)],
-        [("delivered", now - timedelta(hours=1))],
+        [(now - timedelta(hours=1), "SCHEDULED_POLL")],  # bounded timing evidence
+        [("delivered", now - timedelta(hours=1))],  # discord jobs
     ]
 
     evaluator = FC27ShadowEvaluator()
@@ -1122,38 +1121,220 @@ def test_pbr_17_current_and_replay_paths_consistent() -> None:
 
 def test_pbr_18_production_shape_fixture_reconciles_reported_contradiction() -> None:
     now = datetime.now(UTC)
-    # Exactly like the reported production condition:
-    # 18 used in snapshot, provider_attempts is None (reader synthesis: 2 projected before next cycle in 2.2 hours)
-    # next cycle is 2 hours ahead
+    # Reported production shape: 18 used in snapshot, authoritative attempt timing
+    # evidence unavailable (reader denied direct SELECT). The previous implementation
+    # synthesized an even distribution and produced a false-positive EXHAUSTED OPEN.
+    # The corrected behavior MUST return UNKNOWN for both provider rules and MUST NOT
+    # fabricate a capacity comparison.
     snap = _make_snapshot(db_clock=now, rolling_attempts=18, next_poll_hours_ahead=2.2)
     policy = FC27OperationsAlertPolicy()
     decisions = policy.evaluate(snap, provider_attempts=None)
     high = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_HIGH"][0]
     exhausted = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_EXHAUSTED"][0]
-    # In the bug:
-    # HIGH was REMAIN_RESOLVED with "Provider budget capacity sufficient (2 projected >= 3)" (CONTRADICTION!)
-    # EXHAUSTED was OPEN with "Provider budget fully exhausted (18/18)..."
-    # In the fix:
-    # HIGH is SUPPRESSED (SUPERSEDED_BY_EXHAUSTED)
-    assert high.decision == AlertDecisionType.SUPPRESSED
-    assert high.reason_category == "SUPERSEDED_BY_EXHAUSTED"
-    assert "2 >= 3" not in high.summary
-    # EXHAUSTED is OPEN
-    assert exhausted.decision == AlertDecisionType.OPEN
-    # And any comparison in summaries is mathematically true
+    assert high.decision == AlertDecisionType.UNKNOWN
+    assert high.reason_category == "AUTHORITATIVE_ATTEMPT_TIMING_UNAVAILABLE"
+    assert exhausted.decision == AlertDecisionType.UNKNOWN
+    assert exhausted.reason_category == "AUTHORITATIVE_ATTEMPT_TIMING_UNAVAILABLE"
+    # No fabricated projected-vs-required inequality is emitted when evidence is missing.
     for d in decisions:
-        if "projected >=" in d.summary:
-            assert "2 projected >=" not in d.summary
+        if d.alert_type in ("PROVIDER_BUDGET_HIGH", "PROVIDER_BUDGET_EXHAUSTED"):
+            assert "projected >=" not in d.summary
+            assert "projected <" not in d.summary
 
 
 def test_pbr_19_zero_writes_messages_provider_calls_leases() -> None:
     now = datetime.now(UTC)
+    # Authoritative timestamps that genuinely block the next cycle keep an active alert.
+    attempts = [now - timedelta(hours=1)] * 18
     snap = _make_snapshot(db_clock=now, rolling_attempts=18)
     evaluator = FC27ShadowEvaluator()
-    res = evaluator.evaluate_snapshot(snap)
+    res = evaluator.evaluate_snapshot(snap, provider_attempts=attempts)
     assert res.active_alerts_count >= 1
     # Verify no mutating calls or external transport attributes exist on report
     for d in res.decisions:
         san = d.to_sanitized_dict()
         assert "discord_token" not in san
         assert "password" not in san
+
+
+# ==============================================================================
+# 10. AUTHORITATIVE PROVIDER EVIDENCE ACCESS (bounded function) &
+#     REMOVAL OF THE UNSAFE SYNTHETIC FALLBACK
+# ==============================================================================
+
+
+def test_pe_01_fetch_evidence_returns_none_when_unavailable() -> None:
+    from src.fc27_alert_policy import (
+        AUTHORITATIVE_ATTEMPT_TIMING_UNAVAILABLE,
+        fetch_provider_attempt_timing_evidence,
+    )
+
+    conn = MagicMock()
+    cur = MagicMock()
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.execute.side_effect = Exception("permission denied for function fc27_get_provider_attempt_timing_evidence")
+
+    assert fetch_provider_attempt_timing_evidence(conn, window_hours=24) is None
+    conn.rollback.assert_called()
+    assert AUTHORITATIVE_ATTEMPT_TIMING_UNAVAILABLE == "AUTHORITATIVE_ATTEMPT_TIMING_UNAVAILABLE"
+
+
+def test_pe_02_fetch_evidence_returns_ordered_timestamps() -> None:
+    from src.fc27_alert_policy import fetch_provider_attempt_timing_evidence
+
+    now = datetime.now(UTC)
+    rows = [(now - timedelta(hours=2),), (now - timedelta(hours=1),)]
+    conn = MagicMock()
+    cur = MagicMock()
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchall.return_value = rows
+
+    out = fetch_provider_attempt_timing_evidence(conn, window_hours=24)
+    assert out == [rows[0][0], rows[1][0]]
+    # Window bound is clamped and passed as the function argument.
+    call_args = cur.execute.call_args[0]
+    assert "fc27_get_provider_attempt_timing_evidence" in call_args[0]
+    assert call_args[1] == (24,)
+
+
+def test_pe_03_no_evidence_returns_unknown_not_open_no_message() -> None:
+    from src.fc27_alert_policy import AUTHORITATIVE_ATTEMPT_TIMING_UNAVAILABLE
+
+    now = datetime.now(UTC)
+    snap = _make_snapshot(db_clock=now, rolling_attempts=18, next_poll_hours_ahead=2.0)
+    policy = FC27OperationsAlertPolicy()
+    decisions = policy.evaluate(snap, provider_attempts=None)
+    high = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_HIGH"][0]
+    exhausted = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_EXHAUSTED"][0]
+    assert high.decision == AlertDecisionType.UNKNOWN
+    assert exhausted.decision == AlertDecisionType.UNKNOWN
+    assert high.reason_category == AUTHORITATIVE_ATTEMPT_TIMING_UNAVAILABLE
+    assert exhausted.reason_category == AUTHORITATIVE_ATTEMPT_TIMING_UNAVAILABLE
+    provider_messages = [
+        d
+        for d in decisions
+        if d.alert_type in ("PROVIDER_BUDGET_HIGH", "PROVIDER_BUDGET_EXHAUSTED")
+        and d.decision in (AlertDecisionType.OPEN, AlertDecisionType.RESOLVE)
+    ]
+    assert provider_messages == []
+
+
+def test_pe_04_empty_evidence_is_authoritative_zero_not_unknown() -> None:
+    now = datetime.now(UTC)
+    snap = _make_snapshot(db_clock=now, rolling_attempts=0, next_poll_hours_ahead=3.0)
+    policy = FC27OperationsAlertPolicy()
+    decisions = policy.evaluate(snap, provider_attempts=[])
+    high = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_HIGH"][0]
+    exhausted = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_EXHAUSTED"][0]
+    assert high.decision == AlertDecisionType.REMAIN_RESOLVED
+    assert exhausted.decision == AlertDecisionType.REMAIN_RESOLVED
+
+
+def test_pe_05_exact_false_positive_regression_durable_feasible_no_open() -> None:
+    # Production shape: 18 used, 3 restore before the next cycle -> projected 3 >= 3 -> feasible.
+    now = datetime.now(UTC)
+    next_cycle = now + timedelta(hours=2)
+    attempts = [now - timedelta(hours=22)] * 3 + [now - timedelta(hours=1)] * 15
+    policy = FC27OperationsAlertPolicy()
+    forecast = policy.forecast_provider_budget(
+        now=now, attempt_timestamps=attempts, next_cycle_time=next_cycle
+    )
+    assert forecast.attempts_used == 18
+    assert forecast.projected_slots_at_next_cycle == 3
+    assert forecast.is_next_cycle_feasible is True
+    assert forecast.should_open_exhausted is False
+
+    snap = _make_snapshot(db_clock=now, rolling_attempts=18, next_poll_hours_ahead=2.0)
+    decisions = policy.evaluate(snap, provider_attempts=attempts)
+    exhausted = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_EXHAUSTED"][0]
+    high = [d for d in decisions if d.alert_type == "PROVIDER_BUDGET_HIGH"][0]
+    assert exhausted.decision == AlertDecisionType.REMAIN_RESOLVED
+    assert high.decision == AlertDecisionType.REMAIN_RESOLVED
+    assert "3 >= 3" in exhausted.summary
+
+
+def test_pe_06_replay_unavailable_evidence_yields_unknown_no_open() -> None:
+    now = datetime.now(UTC)
+    conn = MagicMock()
+    cur = MagicMock()
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.side_effect = [(now,)]
+
+    def _exec(sql: str, *args: Any) -> None:
+        if "fc27_get_provider_attempt_timing_evidence" in sql:
+            raise Exception("permission denied for function fc27_get_provider_attempt_timing_evidence")
+
+    cur.execute.side_effect = _exec
+    # Heartbeats resolve; jobs list is empty; bounded evidence denied -> provider UNKNOWN.
+    cur.fetchall.return_value = [
+        ("fc27-community-worker", "READY", now - timedelta(hours=24), now - timedelta(seconds=30)),
+        ("fc27-discord-bot", "READY", now - timedelta(hours=24), now - timedelta(seconds=25)),
+    ]
+
+    report = FC27ShadowEvaluator().replay_window(conn, hours=6, interval_seconds=3600)
+    assert report.hypothetical_open_count == 0
+    assert report.evaluations_by_alert_type["PROVIDER_BUDGET_EXHAUSTED"]["UNKNOWN"] >= 1
+    assert report.evaluations_by_alert_type["PROVIDER_BUDGET_HIGH"]["UNKNOWN"] >= 1
+    assert report.actual_database_mutations == 0
+    assert report.actual_provider_requests_made == 0
+    assert report.actual_discord_messages_sent == 0
+
+
+def test_rp_01_replay_detects_long_poll_outage_not_unknown() -> None:
+    # Finding 2: latest scheduled cycle ~50h before the 24h replay start must NOT be
+    # dropped by a 24h-derived lookback. It must be found and the outage detected.
+    now = datetime.now(UTC)
+    conn = MagicMock()
+    cur = MagicMock()
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.side_effect = [(now,)]
+    # Replay start = now-24h; last cycle at replay_start-50h = now-74h (within 168h cap).
+    cycle_ts = now - timedelta(hours=74)
+    rows = [(cycle_ts, "SCHEDULED_POLL") for _ in range(3)]
+    cur.fetchall.side_effect = [
+        rows,  # bounded timing evidence (168h horizon)
+        [],  # discord jobs
+        [
+            ("fc27-community-worker", "READY", now - timedelta(hours=24), now - timedelta(seconds=30)),
+            ("fc27-discord-bot", "READY", now - timedelta(hours=24), now - timedelta(seconds=25)),
+        ],  # heartbeats
+    ]
+    report = FC27ShadowEvaluator().replay_window(conn, hours=24, interval_seconds=3600)
+    poll = report.evaluations_by_alert_type["POLL_OVERDUE"]
+    assert poll["UNKNOWN"] == 0
+    assert poll["OPEN"] >= 1
+
+
+def test_rp_02_replay_incomplete_trailing_window_is_unknown_warmup() -> None:
+    # Finding 3: a 168h replay with only 168h of evidence lacks the pre-start trailing
+    # 24h window for its earliest steps. Those steps must be UNKNOWN (never zero-assumed
+    # and never authoritative), while fully-covered later steps remain authoritative.
+    now = datetime.now(UTC)
+    conn = MagicMock()
+    cur = MagicMock()
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.side_effect = [(now,)]
+    # Few attempts near the end so fully-covered steps are feasible (REMAIN_RESOLVED).
+    rows = [
+        (now - timedelta(hours=2), "SCHEDULED_POLL"),
+        (now - timedelta(hours=1), "SCHEDULED_POLL"),
+        (now - timedelta(hours=1), "SCHEDULED_POLL"),
+    ]
+    cur.fetchall.side_effect = [
+        rows,
+        [],
+        [
+            ("fc27-community-worker", "READY", now - timedelta(hours=24), now - timedelta(seconds=30)),
+            ("fc27-discord-bot", "READY", now - timedelta(hours=24), now - timedelta(seconds=25)),
+        ],
+    ]
+    report = FC27ShadowEvaluator().replay_window(conn, hours=168, interval_seconds=3600)
+    # Warm-up intervals are counted and are UNKNOWN for both provider rules.
+    assert report.provider_incomplete_window_intervals >= 1
+    assert report.evaluations_by_alert_type["PROVIDER_BUDGET_HIGH"]["UNKNOWN"] >= 1
+    assert report.evaluations_by_alert_type["PROVIDER_BUDGET_EXHAUSTED"]["UNKNOWN"] >= 1
+    # Partial evidence never produces a fabricated provider OPEN/RESOLVE.
+    assert report.evaluations_by_alert_type["PROVIDER_BUDGET_EXHAUSTED"]["OPEN"] == 0
+    assert report.evaluations_by_alert_type["PROVIDER_BUDGET_EXHAUSTED"]["RESOLVE"] == 0
+    # Once the trailing window is fully covered, provider rules become authoritative.
+    assert report.evaluations_by_alert_type["PROVIDER_BUDGET_EXHAUSTED"]["REMAIN_RESOLVED"] >= 1

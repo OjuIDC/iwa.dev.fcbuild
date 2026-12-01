@@ -26,6 +26,7 @@ from src.fc27_alert_policy import (
     FC27OperationsAlertPolicy,
     FC27ShadowEvaluator,
     adapt_operations_snapshot_to_policy_input,
+    fetch_provider_attempt_timing_evidence,
 )
 from src.fc27_operations_status import fetch_operations_status_snapshot
 
@@ -129,25 +130,11 @@ def main(argv: list[str] | None = None) -> int:
             snap = fetch_operations_status_snapshot(conn)
             snap = adapt_operations_snapshot_to_policy_input(snap, conn=conn)
 
-            # Query durable provider attempts in rolling 24h window if permitted
-            prov_attempts = None
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        SELECT attempted_at
-                          FROM public.fc27_provider_request_attempts
-                         WHERE attempted_at >= now() - interval '24 hours'
-                         ORDER BY attempted_at ASC;
-                        """
-                    )
-                    prov_attempts = [r[0] for r in cur.fetchall()]
-            except Exception:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-                prov_attempts = None
+            # Authoritative provider-attempt timing evidence, read through the bounded
+            # SECURITY DEFINER function (the reader is denied direct table SELECT).
+            # None => authoritative evidence unavailable; the policy returns UNKNOWN and
+            # NEVER synthesizes timestamps.
+            prov_attempts = fetch_provider_attempt_timing_evidence(conn, window_hours=24)
 
             # Query active alerts
             with conn.cursor() as cur:
