@@ -52,6 +52,37 @@ EXPECTED_MIGRATION_VERSION = "0001_THROUGH_0029"
 BACKUP_SCHEMA_VERSION = "1.0.0"
 _EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
+# Explicit, bounded allowlist of protected-state backup manifest migration versions
+# that may be restored into the current upgrade workflow. This is intentionally a
+# closed set (no prefix matching, no numeric <= acceptance, no open-ended future
+# acceptance). It retains "0001_THROUGH_0028" so a backup taken immediately before
+# the 0028 -> 0029 upgrade can still be restored and then migrated forward to 0029.
+SUPPORTED_RESTORE_MANIFEST_VERSIONS: tuple[str, ...] = (
+    "0001_THROUGH_0013",
+    "0001_THROUGH_0014",
+    "0001_THROUGH_0015",
+    "0001_THROUGH_0016",
+    "0001_THROUGH_0017",
+    "0001_THROUGH_0018",
+    "0001_THROUGH_0019",
+    "0001_THROUGH_0020",
+    "0001_THROUGH_0021",
+    "0001_THROUGH_0022",
+    "0001_THROUGH_0023",
+    "0001_THROUGH_0024",
+    "0001_THROUGH_0025",
+    "0001_THROUGH_0026",
+    "0001_THROUGH_0027",
+    "0001_THROUGH_0028",
+    EXPECTED_MIGRATION_VERSION,
+)
+
+
+def restore_manifest_version_supported(version: str | None) -> bool:
+    """Return True only for the explicit, bounded set of restorable manifest versions."""
+    return version is not None and version in SUPPORTED_RESTORE_MANIFEST_VERSIONS
+
+
 FC27_DOMAIN_TABLES: tuple[str, ...] = (
     "schema_migrations",
     "schema_policy_versions",
@@ -1429,25 +1460,7 @@ def verify_fc27_backup_restore(
                     v in restored_mig
                     for v in ("0013", "0014", "0015", "0016", "0017", "0018", "0019", "0020", "0021", "0022", "0023", "0024", "0025", "0026", "0027", "0028", "0029")
                 )
-                and manifest.migration_version
-                in (
-                    "0001_THROUGH_0013",
-                    "0001_THROUGH_0014",
-                    "0001_THROUGH_0015",
-                    "0001_THROUGH_0016",
-                    "0001_THROUGH_0017",
-                    "0001_THROUGH_0018",
-                    "0001_THROUGH_0019",
-                    "0001_THROUGH_0020",
-                    "0001_THROUGH_0021",
-                    "0001_THROUGH_0022",
-                    "0001_THROUGH_0023",
-                    "0001_THROUGH_0024",
-                    "0001_THROUGH_0025",
-                    "0001_THROUGH_0026",
-                    "0001_THROUGH_0027",
-                    EXPECTED_MIGRATION_VERSION,
-                )
+                and restore_manifest_version_supported(manifest.migration_version)
             )
             if not migration_ok:
                 raise FC27RestoreVerificationError(

@@ -1278,3 +1278,63 @@ def test_pe_06_replay_unavailable_evidence_yields_unknown_no_open() -> None:
     assert report.actual_database_mutations == 0
     assert report.actual_provider_requests_made == 0
     assert report.actual_discord_messages_sent == 0
+
+
+def test_rp_01_replay_detects_long_poll_outage_not_unknown() -> None:
+    # Finding 2: latest scheduled cycle ~50h before the 24h replay start must NOT be
+    # dropped by a 24h-derived lookback. It must be found and the outage detected.
+    now = datetime.now(UTC)
+    conn = MagicMock()
+    cur = MagicMock()
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.side_effect = [(now,)]
+    # Replay start = now-24h; last cycle at replay_start-50h = now-74h (within 168h cap).
+    cycle_ts = now - timedelta(hours=74)
+    rows = [(cycle_ts, "SCHEDULED_POLL") for _ in range(3)]
+    cur.fetchall.side_effect = [
+        rows,  # bounded timing evidence (168h horizon)
+        [],  # discord jobs
+        [
+            ("fc27-community-worker", "READY", now - timedelta(hours=24), now - timedelta(seconds=30)),
+            ("fc27-discord-bot", "READY", now - timedelta(hours=24), now - timedelta(seconds=25)),
+        ],  # heartbeats
+    ]
+    report = FC27ShadowEvaluator().replay_window(conn, hours=24, interval_seconds=3600)
+    poll = report.evaluations_by_alert_type["POLL_OVERDUE"]
+    assert poll["UNKNOWN"] == 0
+    assert poll["OPEN"] >= 1
+
+
+def test_rp_02_replay_incomplete_trailing_window_is_unknown_warmup() -> None:
+    # Finding 3: a 168h replay with only 168h of evidence lacks the pre-start trailing
+    # 24h window for its earliest steps. Those steps must be UNKNOWN (never zero-assumed
+    # and never authoritative), while fully-covered later steps remain authoritative.
+    now = datetime.now(UTC)
+    conn = MagicMock()
+    cur = MagicMock()
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchone.side_effect = [(now,)]
+    # Few attempts near the end so fully-covered steps are feasible (REMAIN_RESOLVED).
+    rows = [
+        (now - timedelta(hours=2), "SCHEDULED_POLL"),
+        (now - timedelta(hours=1), "SCHEDULED_POLL"),
+        (now - timedelta(hours=1), "SCHEDULED_POLL"),
+    ]
+    cur.fetchall.side_effect = [
+        rows,
+        [],
+        [
+            ("fc27-community-worker", "READY", now - timedelta(hours=24), now - timedelta(seconds=30)),
+            ("fc27-discord-bot", "READY", now - timedelta(hours=24), now - timedelta(seconds=25)),
+        ],
+    ]
+    report = FC27ShadowEvaluator().replay_window(conn, hours=168, interval_seconds=3600)
+    # Warm-up intervals are counted and are UNKNOWN for both provider rules.
+    assert report.provider_incomplete_window_intervals >= 1
+    assert report.evaluations_by_alert_type["PROVIDER_BUDGET_HIGH"]["UNKNOWN"] >= 1
+    assert report.evaluations_by_alert_type["PROVIDER_BUDGET_EXHAUSTED"]["UNKNOWN"] >= 1
+    # Partial evidence never produces a fabricated provider OPEN/RESOLVE.
+    assert report.evaluations_by_alert_type["PROVIDER_BUDGET_EXHAUSTED"]["OPEN"] == 0
+    assert report.evaluations_by_alert_type["PROVIDER_BUDGET_EXHAUSTED"]["RESOLVE"] == 0
+    # Once the trailing window is fully covered, provider rules become authoritative.
+    assert report.evaluations_by_alert_type["PROVIDER_BUDGET_EXHAUSTED"]["REMAIN_RESOLVED"] >= 1

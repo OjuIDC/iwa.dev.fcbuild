@@ -680,3 +680,28 @@ def test_backup_uri_resolution_precedence_and_diagnostics(
         assert "top_secret_token_88" not in combined
         assert "does_not_exist_secret_token_abc123" not in combined
         assert "postgresql://" not in combined
+
+
+def test_restore_manifest_version_allowlist_is_bounded() -> None:
+    """Finding 1: retain 0028 for 0029 upgrade; reject unsupported/future/corrupt versions."""
+    from src.fc27_backup_restore import (
+        EXPECTED_MIGRATION_VERSION,
+        restore_manifest_version_supported,
+    )
+
+    assert EXPECTED_MIGRATION_VERSION == "0001_THROUGH_0029"
+    # 0028 backup must be accepted so it can be restored and upgraded to 0029.
+    assert restore_manifest_version_supported("0001_THROUGH_0028") is True
+    # Current version accepted.
+    assert restore_manifest_version_supported("0001_THROUGH_0029") is True
+    # Historical in-range version accepted.
+    assert restore_manifest_version_supported("0001_THROUGH_0013") is True
+    assert restore_manifest_version_supported("0001_THROUGH_0027") is True
+    # Unsupported older version (below the supported range) rejected.
+    assert restore_manifest_version_supported("0001_THROUGH_0012") is False
+    # Unknown future version rejected (no open-ended future acceptance).
+    assert restore_manifest_version_supported("0001_THROUGH_0030") is False
+    # Corrupt / non-canonical value rejected (no prefix matching).
+    assert restore_manifest_version_supported("0001_THROUGH_0028_EXTRA") is False
+    assert restore_manifest_version_supported("0028") is False
+    assert restore_manifest_version_supported(None) is False

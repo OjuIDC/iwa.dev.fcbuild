@@ -36,6 +36,13 @@ from src.fc27_operations_status import (
 AUTHORITATIVE_ATTEMPT_TIMING_UNAVAILABLE = "AUTHORITATIVE_ATTEMPT_TIMING_UNAVAILABLE"
 PROVIDER_EVIDENCE_WINDOW_MIN_HOURS = 1
 PROVIDER_EVIDENCE_WINDOW_MAX_HOURS = 168
+# Provider forecasts use a 24h trailing rolling window per evaluated step.
+PROVIDER_ROLLING_WINDOW_HOURS = 24
+# Poll-schedule history is a DISTINCT requirement (documented minimum lookback).
+# It must never be derived from the 24h provider rolling window.
+POLL_SCHEDULE_LOOKBACK_HOURS = 48
+# Replay warm-up reason: the full trailing provider window is not yet covered.
+INCOMPLETE_TRAILING_PROVIDER_WINDOW = "INCOMPLETE_TRAILING_PROVIDER_WINDOW"
 
 
 def fetch_provider_attempt_timing_evidence(
@@ -987,6 +994,7 @@ class FC27ShadowReport:
     actual_discord_messages_sent: int = 0
     actual_database_mutations: int = 0
     actual_provider_requests_made: int = 0
+    provider_incomplete_window_intervals: int = 0
 
     def format_text(self) -> str:
         """Format clean, sanitized text summary under 2000 characters."""
@@ -1201,14 +1209,19 @@ class FC27ShadowEvaluator:
         window_start = db_now - timedelta(hours=bounded_hours)
 
         # 1. Fetch authoritative provider-attempt timing evidence via the bounded,
-        #    least-privilege SECURITY DEFINER function. This replaces direct table SELECT
-        #    (which the shadow reader is denied) and NEVER synthesizes timestamps.
-        #    None => authoritative evidence unavailable => provider rules become UNKNOWN.
-        #    A trailing 24h lookback is added so the earliest replay steps have full windows.
-        evidence_window_hours = max(
-            PROVIDER_EVIDENCE_WINDOW_MIN_HOURS,
-            min(PROVIDER_EVIDENCE_WINDOW_MAX_HOURS, bounded_hours + 24),
-        )
+        #    least-privilege SECURITY DEFINER function. NEVER synthesize timestamps.
+        #
+        #    Evidence horizon: request the function's maximum bounded horizon (168h).
+        #    This serves two DISTINCT requirements without conflating their windows:
+        #      * provider rolling-budget forecasts: a 24h trailing window per step
+        #        (PROVIDER_ROLLING_WINDOW_HOURS); and
+        #      * poll-schedule history: locate the latest scheduled cycle before the
+        #        replay start (documented minimum POLL_SCHEDULE_LOOKBACK_HOURS=48h; we
+        #        look up to the 168h cap so genuine long outages are still detected).
+        #    If a required cycle or trailing window predates the available horizon, the
+        #    affected rule is treated as UNKNOWN (never fabricated, never zero-assumed).
+        evidence_window_hours = PROVIDER_EVIDENCE_WINDOW_MAX_HOURS
+        evidence_coverage_start = db_now - timedelta(hours=evidence_window_hours)
         attempt_rows: list[Any] | None
         try:
             with conn.cursor() as cur:
@@ -1298,6 +1311,7 @@ class FC27ShadowEvaluator:
         # Track simulation state across discrete time steps
         step_delta = timedelta(seconds=bounded_interval)
         current_time = window_start + step_delta
+        provider_incomplete_window_intervals = 0
 
         eval_counts: dict[str, dict[str, int]] = {
             a_type: {"OPEN": 0, "KEEP_OPEN": 0, "RESOLVE": 0, "REMAIN_RESOLVED": 0, "SUPPRESSED": 0, "UNKNOWN": 0}
@@ -1314,17 +1328,28 @@ class FC27ShadowEvaluator:
         while current_time <= db_now:
             snapshots_count += 1
 
-            # Sub-slice attempts in 24h rolling window at current_time
-            step_attempts = [ts for ts in all_attempts if ts > (current_time - timedelta(hours=24)) and ts <= current_time]
+            # Provider rolling 24h window at current_time. The forecast is authoritative
+            # ONLY once the full trailing window is covered by fetched evidence.
+            provider_window_start_required = current_time - timedelta(hours=PROVIDER_ROLLING_WINDOW_HOURS)
+            provider_evidence_complete = (
+                attempts_available and evidence_coverage_start <= provider_window_start_required
+            )
+            step_attempts = [
+                ts for ts in all_attempts if ts > provider_window_start_required and ts <= current_time
+            ]
 
-            # Last completed scheduled poll cycle before current_time
+            # Last completed scheduled poll cycle before current_time (poll lookback is
+            # independent of the provider rolling window; history fetched up to 168h).
             recent_completed = [ts for ts in scheduled_cycle_times if ts <= current_time]
             last_completed = recent_completed[-1] if recent_completed else None
             next_expected = (last_completed + timedelta(hours=4)) if last_completed else None
 
-            # Authoritative forecast only when authoritative timing AND schedule evidence exist.
+            # Authoritative forecast only when evidence is complete and a schedule exists.
             forecast = None
-            if attempts_available and next_expected is not None:
+            if attempts_available and not provider_evidence_complete:
+                # Warm-up: never treat partial evidence as authoritative or as zero usage.
+                provider_incomplete_window_intervals += 1
+            elif provider_evidence_complete and next_expected is not None:
                 forecast = self.policy.forecast_provider_budget(
                     now=current_time,
                     attempt_timestamps=step_attempts,
@@ -1433,4 +1458,5 @@ class FC27ShadowEvaluator:
             actual_discord_messages_sent=0,
             actual_database_mutations=0,
             actual_provider_requests_made=0,
+            provider_incomplete_window_intervals=provider_incomplete_window_intervals,
         )
