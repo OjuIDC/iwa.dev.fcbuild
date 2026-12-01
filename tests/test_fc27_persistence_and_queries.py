@@ -435,7 +435,7 @@ def test_10_grants_policy_version_14_recorded(pg_db_migrated) -> None:
                 """
                 SELECT version, sha256, applied_by
                 FROM public.schema_policy_versions
-                WHERE policy = 'grants' AND version = 29
+                WHERE policy = 'grants' AND version = 30
                 """
             )
             row = cur.fetchone()
