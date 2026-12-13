@@ -77,6 +77,7 @@ Discord limits each `app_commands.Group` (`/fc27`) to 25 direct child subcommand
 
 The operations alert dispatch subsystem asynchronously delivers queued operator alerts to dedicated Discord channels:
 - **Default Disabled**: `FC27_OPERATIONS_ALERT_DISPATCH_ENABLED=false` ensures no messages are sent unless explicitly enabled.
+- **Evaluator (independent gate)**: The periodic production alert evaluator runs in the Discord bot runtime only when both `FC27_OPERATIONS_ALERTS_ENABLED=true` and `FC27_OPERATIONS_ALERT_POLICY_ENABLED=true`. It evaluates the authoritative operations snapshot through the production alert policy (60s default cadence via `FC27_OPERATIONS_ALERT_EVALUATION_INTERVAL_SECONDS`, single-flight, startup-readiness gated) and synchronizes durable alert lifecycles and delivery reservations through `FC27AlertManager`. It never sends Discord messages and never synthesizes provider timestamps; missing authoritative provider evidence fails closed (UNKNOWN decides no transition). Enabling the evaluator never enables dispatch, and vice versa. With either gate false, no evaluation loop runs and no alert writes or reservations occur.
 - **Symbolic Destination Binding**: `FC27_OPERATIONS_ALERT_DESTINATION=fc27-operations` enforces symbolic key routing through `public.fc27_discord_destinations` with `message_kind = 'OPERATIONS_ALERT'`. Numeric channel IDs as destinations fail closed.
 - **Alert Lifecycle Events**:
   - `OPEN`: Dispatched when an alert is first opened (🔴 `CRITICAL`, 🟡 `WARNING`, ℹ️ `INFO`).
