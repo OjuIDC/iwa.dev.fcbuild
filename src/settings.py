@@ -996,6 +996,28 @@ def get_fc27_operations_alert_shadow_interval_seconds(*, strict: bool = False) -
     return num
 
 
+def get_fc27_operations_alert_evaluation_interval_seconds(*, strict: bool = False) -> int:
+    """Return production alert evaluation interval in seconds (default: 60, range 10..900)."""
+    raw = os.getenv("FC27_OPERATIONS_ALERT_EVALUATION_INTERVAL_SECONDS")
+    if raw is None or not raw.strip():
+        return 60
+    try:
+        num = int(raw.strip())
+    except ValueError:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_ALERT_EVALUATION_INTERVAL_SECONDS must be an integer between 10 and 900, got '{raw}'"
+            )
+        return 60
+    if not 10 <= num <= 900:
+        if strict:
+            raise ConfigError(
+                f"FC27_OPERATIONS_ALERT_EVALUATION_INTERVAL_SECONDS must be between 10 and 900, got {num}"
+            )
+        return 60
+    return num
+
+
 def get_fc27_operations_alert_deployment_grace_seconds(*, strict: bool = False) -> int:
     """Return deployment grace period in seconds (default: 300, range 0..1800)."""
     raw = os.getenv("FC27_OPERATIONS_ALERT_DEPLOYMENT_GRACE_SECONDS")

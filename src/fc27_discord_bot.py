@@ -475,6 +475,8 @@ class FC27DiscordBotConfig(BaseModel):
     operations_alert_dispatch_interval_seconds: int = Field(default=30, ge=10, le=300)
     operations_alert_dispatch_batch_size: int = Field(default=5, ge=1, le=10)
     operations_alert_dispatch_max_attempts: int = Field(default=3, ge=1, le=5)
+    operations_alert_policy_enabled: bool = False
+    operations_alert_evaluation_interval_seconds: int = Field(default=60, ge=10, le=900)
 
     @property
     def match_results_writer_role_ids(self) -> frozenset[str]:
@@ -623,6 +625,10 @@ class FC27DiscordBotConfig(BaseModel):
             ops_dispatch_interval = settings.get_fc27_operations_alert_dispatch_interval_seconds(strict=strict)
             ops_dispatch_batch = settings.get_fc27_operations_alert_dispatch_batch_size(strict=strict)
             ops_dispatch_max_attempts = settings.get_fc27_operations_alert_dispatch_max_attempts(strict=strict)
+            ops_policy_enabled = settings.is_fc27_operations_alert_policy_enabled(strict=strict)
+            ops_evaluation_interval = (
+                settings.get_fc27_operations_alert_evaluation_interval_seconds(strict=strict)
+            )
         except ConfigError as exc:
             raise FC27DiscordDisabledError(str(exc)) from exc
         if dispatch_enabled and not results_chan:
@@ -668,6 +674,8 @@ class FC27DiscordBotConfig(BaseModel):
             operations_alert_dispatch_interval_seconds=ops_dispatch_interval,
             operations_alert_dispatch_batch_size=ops_dispatch_batch,
             operations_alert_dispatch_max_attempts=ops_dispatch_max_attempts,
+            operations_alert_policy_enabled=ops_policy_enabled,
+            operations_alert_evaluation_interval_seconds=ops_evaluation_interval,
         )
 
 
@@ -4755,6 +4763,7 @@ def run_discord_gateway_bot(
 
     dispatch_runtime: dict[str, Any] = {"task": None, "stop_event": None}
     ops_dispatch_runtime: dict[str, Any] = {"task": None, "stop_event": None}
+    ops_eval_runtime: dict[str, Any] = {"task": None, "stop_event": None}
     health_runtime: dict[str, Any] = {
         "ready": False,
         "gateway_connected": False,
@@ -4791,6 +4800,17 @@ def run_discord_gateway_bot(
             str(exc), extra_secrets=(resolved_token,)
         )
         print(f"DISCORD_DISPATCH_TASK_FAILED error={safe_diag}", flush=True)
+
+    def _on_ops_eval_task_done(task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is None:
+            return
+        safe_diag = redact_sensitive_text(
+            str(exc), extra_secrets=(resolved_token,)
+        )
+        print(f"DISCORD_OPERATIONS_ALERT_EVALUATOR_TASK_FAILED error={safe_diag}", flush=True)
 
     class _FC27ReadOnlyGatewayClient(discord.Client):
         def __init__(self) -> None:
@@ -4869,6 +4889,48 @@ def run_discord_gateway_bot(
                 ops_dispatch_runtime["stop_event"] = ops_stop_event
                 ops_dispatch_runtime["task"] = ops_task
 
+            if getattr(config, "operations_alerts_enabled", False) and getattr(
+                config, "operations_alert_policy_enabled", False
+            ):
+                from src.fc27_operations_alert_evaluator import (
+                    FC27OperationsAlertEvaluatorConfig,
+                    run_operations_alert_evaluator_loop,
+                )
+
+                ops_eval_stop_event = asyncio.Event()
+                ops_eval_cfg = FC27OperationsAlertEvaluatorConfig(
+                    alerts_enabled=True,
+                    policy_enabled=True,
+                    evaluation_interval_seconds=(
+                        config.operations_alert_evaluation_interval_seconds
+                    ),
+                    destination_key=config.operations_alert_destination,
+                    suppression_seconds=config.operations_alert_suppression_seconds,
+                )
+
+                def _ops_evaluator_ready() -> bool:
+                    return bool(health_runtime["ready"]) and bool(
+                        health_runtime["gateway_connected"]
+                    )
+
+                ops_eval_task = asyncio.create_task(
+                    run_operations_alert_evaluator_loop(
+                        config=ops_eval_cfg,
+                        reader_conn_or_uri_factory=lambda: settings.read_fc27_discord_reader_uri(
+                            required=False
+                        ),
+                        writer_conn_or_uri_factory=lambda: (
+                            resolve_match_results_writer_uri(strict=False)
+                        ),
+                        stop_event=ops_eval_stop_event,
+                        ready_fn=_ops_evaluator_ready,
+                    ),
+                    name="fc27-operations-alert-evaluator",
+                )
+                ops_eval_task.add_done_callback(_on_ops_eval_task_done)
+                ops_eval_runtime["stop_event"] = ops_eval_stop_event
+                ops_eval_runtime["task"] = ops_eval_task
+
         async def on_ready(self) -> None:
             health_runtime["ready"] = True
             health_runtime["gateway_connected"] = True
@@ -4893,6 +4955,11 @@ def run_discord_gateway_bot(
             )
             print(
                 f"DISCORD_OPERATIONS_ALERT_DISPATCH_ENABLED={'YES' if config.operations_alert_dispatch_enabled else 'NO'}",
+                flush=True,
+            )
+            print(
+                "DISCORD_OPERATIONS_ALERT_EVALUATOR_ENABLED="
+                f"{'YES' if (config.operations_alerts_enabled and config.operations_alert_policy_enabled) else 'NO'}",
                 flush=True,
             )
 
@@ -4988,6 +5055,20 @@ def run_discord_gateway_bot(
                         ops_task.cancel()
                         try:
                             await ops_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+            ops_eval_stop_event = ops_eval_runtime.get("stop_event")
+            ops_eval_task = ops_eval_runtime.get("task")
+            if ops_eval_stop_event is not None:
+                ops_eval_stop_event.set()
+            if ops_eval_task is not None:
+                if not ops_eval_task.done():
+                    try:
+                        await asyncio.wait_for(ops_eval_task, timeout=5.0)
+                    except (asyncio.TimeoutError, Exception):
+                        ops_eval_task.cancel()
+                        try:
+                            await ops_eval_task
                         except (asyncio.CancelledError, Exception):
                             pass
             if heartbeat is not None:
